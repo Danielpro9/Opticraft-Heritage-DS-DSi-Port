@@ -46,6 +46,7 @@ Java_DS_DSi\1.2.5.jar      <- Your Minecraft 1.2.5 .jar
 Java_DS_DSi\resources\     <- Your complete resources folder
 
 *(This folder is ignored by git and never distributed).*
+```
 
 ### Step 3: Compile (Windows)
 Double-click **`COMPILAR OPTICRAFT.bat`**.
@@ -53,7 +54,7 @@ Double-click **`COMPILAR OPTICRAFT.bat`**.
 * If your `.jar` and `resources` folder are found inside `Java_DS_DSi\`, it converts all textures, sounds, and music into:
   ```text
   bin\OptiCraft\assets.pak
-  ```
+  
 * It compiles three `.nds` ROMs (without embedded copyrighted data):
   * `bin\OptiCraftDsi.nds` — **Nintendo DSi** (and Nintendo 3DS in DSi mode)
   * `bin\OptiCraftDs.nds` — **Original Nintendo DS** (NTR mode), offline / no-network build (more free RAM for singleplayer)
