@@ -150,5 +150,6 @@ OptiCraft Heritage is developed as an independent clean-room implementation in C
 
 * **OptiJuegos:** Creator of [OptiCraft Heritage], the clean-room C++ engine this project is based on.
 * **Danielpro9:** creator of both the **Nintendo DSi** and **Nintendo DS** ports, tested on real Nintendo hardware (idk why I put this).
+* **JohanGCX**, creator of https://github.com/JohanGCX/EaglercraftDS-1.7.3 , and I use the bottom screen style as it looks in-game.
 * **atomik07/yetanothervocaloidfan (Friend):A Tested early builds of the Nintendo DSi port on real DSi hardware.
 * **BlocksDS, libnds & DSWiFi:** Nintendo DS / DSi homebrew toolchain and libraries.
