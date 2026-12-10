@@ -113,7 +113,7 @@ docker run --rm -v "$PWD:/repo" -w /repo opticraft-assets:2 python scripts/build
 
 ## Controls
 
-*(Note: Controls can be remapped in the Options menu).*
+*(Note: Controls can be remapped in the Options menu)*
 
 | Input | Action (In-Game) |
 | :--- | :--- |
