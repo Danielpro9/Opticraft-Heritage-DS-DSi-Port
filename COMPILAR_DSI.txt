@@ -1,0 +1,110 @@
+OPTICRAFT PARA NINTENDO DSi Y NINTENDO DS: COMPILAR, INSTALAR Y JUGAR
+====================================================================
+
+OptiCraft NO incluye ni reparte ningun archivo de Minecraft (texturas,
+sonidos, musica). Para jugar necesitas TU PROPIA copia comprada de Minecraft
+Java Edition 1.2.5: los datos del juego se generan en tu PC a partir de ella.
+
+
+PASO 1 - LO QUE NECESITAS (una sola vez)
+----------------------------------------
+  a) Windows 10 u 11.
+  b) Docker Desktop: https://www.docker.com/products/docker-desktop/
+     Si no lo tienes, "COMPILAR OPTICRAFT.bat" intenta instalarlo solo (winget).
+     Despues de instalarlo: reinicia si lo pide, abre Docker Desktop y espera
+     a que diga "Engine running".
+  c) Este proyecto completo, descomprimido (incluye external\zlib y external\stb).
+  d) Tu Minecraft Java Edition 1.2.5 (para los datos del juego):
+       - El .jar de la version 1.2.5. En Windows suele estar en
+           %APPDATA%\.minecraft\versions\1.2.5\1.2.5.jar
+         (en una instalacion antigua es bin\minecraft.jar). Cualquier nombre .jar sirve.
+       - La carpeta "resources" de esa instalacion (%APPDATA%\.minecraft\resources),
+         con sound, newsound, music, newmusic y streaming. Sin ella el juego
+         no tiene sonidos ni musica.
+
+
+PASO 2 - PONER TUS ARCHIVOS DE MINECRAFT EN EL PROYECTO
+-------------------------------------------------------
+  En la raiz del proyecto (junto a "COMPILAR OPTICRAFT.bat") esta la carpeta
+  "Java_DS_DSi" (si no existe, ejecuta el .bat una vez y se crea sola, con un
+  LEEME.txt dentro). Copia ahi:
+
+       Java_DS_DSi\1.2.5.jar          <- tu .jar
+       Java_DS_DSi\resources\         <- tu carpeta resources completa
+       Java_DS_DSi\extras\            <- (opcional) archivos propios de OptiCraft
+
+  Esa carpeta nunca se sube a git ni se reparte: es solo tuya.
+
+
+PASO 3 - COMPILAR
+-----------------
+  - Doble clic en "COMPILAR OPTICRAFT.bat".
+  - La primera vez descarga la imagen de compilacion y prepara el convertidor
+    de datos (grande, tarda varios minutos). Las siguientes veces solo
+    recompila lo que cambio.
+  - Si encuentra tu .jar (y resources) en Java_DS_DSi, convierte las texturas,
+    los sonidos y la musica al formato que lee la DS/DSi y genera:
+       bin\OptiCraft\assets.pak
+  - Siempre genera las tres ROMs (sin datos dentro):
+       bin\OptiCraftDsi.nds   Nintendo DSi (y 3DS en modo DSi)
+       bin\OptiCraftDs.nds    DS original (modo NTR), sin red (mas RAM libre)
+       bin\OptiCraftDsNet.nds DS original (modo NTR) con Wi-Fi: LAN y Multijugador
+  - Si no hay .jar en Java_DS_DSi, avisa "[SIN DATOS]" y compila solo las ROMs.
+
+  Otras opciones (ventana de comandos dentro de la carpeta del proyecto):
+    "COMPILAR OPTICRAFT.bat" dsi     solo la ROM de DSi
+    "COMPILAR OPTICRAFT.bat" ds      solo las ROMs de DS
+    "COMPILAR OPTICRAFT.bat" datos   solo genera bin\OptiCraft\assets.pak
+    "COMPILAR OPTICRAFT.bat" clean   borra la compilacion anterior
+
+
+PASO 4 - INSTALAR EN LA TARJETA SD / FLASHCARD
+----------------------------------------------
+  1. Copia la carpeta bin\OptiCraft a la RAIZ de la tarjeta, de modo que quede:
+         DS original:  (raiz)\OptiCraft\assets.pak
+         DSi / 3DS:    (raiz)\OptiCraftDSi\assets.pak   (renombra la carpeta)
+     La version DSi busca primero OptiCraftDSi (da igual mayusculas o
+     minusculas) y, si ahi no hay datos, usa OptiCraft. Asi, en una consola
+     donde tengas las dos versiones, cada una guarda sus mundos y opciones en
+     su propia carpeta. (En la DSi tambien vale una carpeta data en lugar del
+     .pak; usa solo una de las dos.)
+  2. Copia la ROM que vayas a usar donde tu menu busca los juegos:
+       - DSi / 3DS (TWiLight Menu++, Unlaunch...): OptiCraftDsi.nds
+       - DS original con flashcard: OptiCraftDs.nds (o OptiCraftDsNet.nds
+         para jugar en red; tiene menos RAM libre)
+  3. Opcional: paquetes de texturas en (raiz)\OptiCraft\texturepacks\
+
+
+PASO 5 - JUGAR
+--------------
+  - Arranca la ROM desde tu menu. La DS lee (raiz)\OptiCraft\assets.pak; la
+    DSi lee (raiz)\OptiCraftDSi\assets.pak, o (raiz)\OptiCraft si no existe.
+  - En esa misma carpeta se guardan tambien los mundos (saves\), las
+    opciones y el debug.log (util para reportar errores).
+  - Si falta assets.pak, la ROM muestra una pantalla que dice donde ponerlo.
+
+
+LINUX / MACOS (sin .bat), con Docker
+------------------------------------
+  Desde src/dsi:
+  docker run --rm -v "$PWD/../..:/repo" -w /repo/src/dsi skylyrac/blocksds:slim-latest \
+    bash -lc "make -j4 -f Makefile.game"                                  # DSi
+  docker run --rm -v "$PWD/../..:/repo" -w /repo/src/dsi skylyrac/blocksds:slim-latest \
+    bash -lc "make -j4 -f Makefile.game VARIANT_NAME=OptiCraftDs NTR_COMPAT=1 OPT=-Os \
+    EXTRA_DEFINES='-DDSI_NTR_BUILD=1 -DNO_NETWORK -DDSI_SAMPLE_PROFILER=0'"  # DS sin red
+  ... make -j4 -f Makefile.game VARIANT_NAME=OptiCraftDsNet NTR_COMPAT=1 NTR_NET=1 OPT=-Os \
+    EXTRA_DEFINES='-DDSI_NTR_BUILD=1 -DDSI_SAMPLE_PROFILER=0'"  # DS con red
+  assets.pak, desde la raiz del proyecto:
+    docker build -t opticraft-assets:2 tools/assets
+    docker run --rm -v "$PWD:/repo" -w /repo opticraft-assets:2 python scripts/build_assets.py \
+      --jar /repo/Java_DS_DSi/1.2.5.jar --resources /repo/Java_DS_DSi/resources \
+      --work /repo/build_assets --out /repo/bin/OptiCraft/assets.pak
+
+
+SI ALGO FALLA
+-------------
+  - "Docker no esta encendido": abre Docker Desktop y espera a "Engine running".
+  - "Falta la carpeta external\zlib": el proyecto no se descomprimio completo.
+  - "No se genero ...nds": busca las lineas que digan "error:" en la ventana.
+  - "[SIN DATOS]": falta tu .jar en Java_DS_DSi (las ROMs se compilan igual).
+  - El juego sin sonido: falta la carpeta resources en Java_DS_DSi al compilar.
