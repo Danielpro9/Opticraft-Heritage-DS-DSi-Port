@@ -25,6 +25,7 @@ This entire port (both the Nintendo DSi and original Nintendo DS builds) was cre
 * **Dual-Screen Gameplay & Controls:** Uses both screens during gameplay, featuring touch-screen menus, hotbar, inventory (Legacy Crafting and Java inventory), full button remapping, and optional ABXY camera controls.
 * **Audio:** Sound effects and music support.
 * **Multiplayer:** Local multiplayer between DS and DSi consoles, as well as online multiplayer with **Java 1.2.5 servers** over Wi-Fi on both versions (includes in-game chat). *(Note: A dedicated `no-net` DS ROM is built alongside the Wi-Fi build to maximize available RAM and performance in singleplayer).*
+* All Java 1.2.5 features works
 
 ---
 
