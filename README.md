@@ -19,7 +19,7 @@ This entire port (both the Nintendo DSi and original Nintendo DS builds) was cre
 * **Game Modes & Worlds:** Survival and Creative modes, world generation, saving, and deleting worlds (supports loading Minecraft 1.2.5 worlds from PC).
 * **Dimensions:** Full support for the Overworld, **The Nether**, and **The End** on both versions.
 * **Performance & Graphics:**
-  * Focused on running at a smooth **30 FPS** on both consoles, with an unlockable **60 FPS** option on the Nintendo DSi.
+  * Focused on running at a smooth **30 FPS** on both consoles, with an unlockable **60 FPS** experimental option on the Nintendo DSi.
   * Day/night cycle and **dynamic lighting** support.
   * Texture pack (`texturepacks/`) and custom skin support.
 * **Dual-Screen Gameplay & Controls:** Uses both screens during gameplay, featuring touch-screen menus, hotbar, inventory (Legacy Crafting and Java inventory), full button remapping, and optional ABXY camera controls.
