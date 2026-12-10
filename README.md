@@ -1,6 +1,6 @@
 # OptiCraft: Nintendo DSi / DS Edition
 
-Minecraft 1.2.5 running natively on the **Nintendo DSi** and **Nintendo DS / DS Lite** — a fan port of OptiCraft Heritage, an independent clean-room C++ reimplementation of classic Minecraft.
+Minecraft 1.2.5 running natively on the **Nintendo DSi** and **Nintendo DS / DS Lite** — a port of OptiCraft Heritage, an independent clean-room C++ reimplementation of classic Minecraft.
 
 This port is focused on the Nintendo DSi and Nintendo DS, optimizing the codebase to run smoothly on both consoles while development continues to push performance even further on the consoles.
 
