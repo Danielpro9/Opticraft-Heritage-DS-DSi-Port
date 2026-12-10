@@ -4,7 +4,7 @@ OptiCraft Heritage is a heavily modified, clean-room C++ implementation of class
 
 This repository is not intended to be a line-for-line source translation. The runtime, platform layers, rendering paths, input backends, storage systems, user interface, asset loading, memory policies, and console support have been extensively reworked for the needs of this project.
 
-## Project goals.
+## Project goals
 
 - Keep the implementation portable across desktop PC, PlayStation 2, and Nintendo Wii.
 - Preserve the intended classic gameplay and visual behavior where practical while allowing platform-specific adaptations.
