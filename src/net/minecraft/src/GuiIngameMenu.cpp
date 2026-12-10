@@ -1,0 +1,426 @@
+#include <cstdio>
+#include "GuiIngameMenu.h"
+#include "GuiButton.h"
+#include "GuiOptions.h"
+#include "GameSettings.h"
+#include "legacy/LegacyHelpOptions.h"
+#include "legacy/LegacyGuiButton.h"
+#include "legacy/LegacyMainMenuLayout.h"
+#include "legacy/LegacyMenuHints.h"
+#include "legacy/LegacyMenuNavigation.h"
+#include "legacy/LegacyPauseStyle.h"
+#include "legacy/LegacyUiAssets.h"
+#include "legacy/LegacyUiPolicy.h"
+#include "RenderEngine.h"
+#include "GuiMainMenu.h"
+#include "GuiAchievements.h"
+#include "GuiStats.h"
+#include "StatCollector.h"
+#include "StatList.h"
+#include "MathHelper.h"
+#include "FontRenderer.h"
+#include "Minecraft.h"
+#include "StatFileWriter.h"
+#include "World.h"
+#include "SoundManager.h"
+#include "java/System.h"
+#include "pc/lwjgl/Keyboard.h"
+#include "platform/Input.h"
+#include "platform/PlatformConfig.h"
+#if PLATFORM_DSI
+#include "dsi/net/DsiLocalLink.h"
+#include "dsi/net/GuiDsiLan.h"
+#endif
+
+GuiIngameMenu::GuiIngameMenu()
+	: updateCounter2(0)
+	, updateCounter(0)
+	, selectedControlIndex(-1)
+	, hoveredControlIndex(-1)
+#if PLATFORM_PS2 || PLATFORM_WII || PLATFORM_DSI
+	, legacyPauseOpenedAtMillis(System::currentTimeMillis())
+#endif
+#if PLATFORM_PS2
+	, ps2PauseStartReleaseLatch(true)
+#endif
+{
+}
+
+bool GuiIngameMenu::usesSpecializedMenuNavigation() const
+{
+	return mc != nullptr && mc->gameSettings != nullptr && mc->gameSettings->legacyUI;
+}
+
+#if PLATFORM_DSI
+// "Open to LAN" is offered in single-player worlds only (the world is the one
+// that gets shared); once the room is open it shows how many players joined.
+bool GuiIngameMenu::dsiLanButtonShown() const
+{
+#if defined(DSI_NTR_BUILD) && !defined(DSI_NTR_NET)
+	return false; // plain DS "nonet" ROM: no LAN stack in it
+#else
+	return mc != nullptr && !mc->isMultiplayerWorld();
+#endif
+}
+
+std::string GuiIngameMenu::dsiLanButtonLabel() const
+{
+	if (DsiLocalLink::active() && DsiLocalLink::isHost())
+	{
+		char label[40];
+		std::snprintf(label, sizeof(label), "LAN room (%d players)", 1 + DsiLocalLink::peerCount());
+		return label;
+	}
+	return "Open to LAN";
+}
+#else
+bool GuiIngameMenu::dsiLanButtonShown() const { return false; }
+std::string GuiIngameMenu::dsiLanButtonLabel() const { return std::string(); }
+#endif
+
+void GuiIngameMenu::initGui()
+{
+	updateCounter2 = 0;
+	savePending = true;
+	controlList.clear();
+
+	const bool legacyPause = mc != nullptr && mc->gameSettings != nullptr && mc->gameSettings->legacyUI;
+	if (legacyPause)
+	{
+		const LegacyMainMenuLayout layout = legacyMainMenuLayout(width, height, legacyPauseButtonCount() + (dsiLanButtonShown() ? 1 : 0));
+		const int_t stride = layout.buttonHeight + layout.buttonSpacing;
+		const float_t alpha = legacyPauseButtonOpacity();
+		int_t row = 0;
+
+		auto addLegacyButton = [&](int_t id, const std::string &label)
+		{
+			controlList.push_back(new LegacyGuiButton(id, layout.buttonX,
+				layout.firstButtonY + row * stride, layout.buttonWidth, layout.buttonHeight, label, alpha));
+			++row;
+		};
+
+		addLegacyButton(4, "Resume Game");
+		addLegacyButton(0, "Help & Options");
+#if !defined(DSI_NTR_BUILD)
+		addLegacyButton(5, "Achievements");
+		addLegacyButton(6, "Statistics");
+#endif
+		if (dsiLanButtonShown())
+			addLegacyButton(7, dsiLanButtonLabel());
+		addLegacyButton(1, mc->isMultiplayerWorld() ? "Disconnect" : "Save & Quit");
+		hoveredControlIndex = -1;
+		syncLegacySelection();
+		return;
+	}
+
+	int_t off = -16;
+	controlList.push_back(new GuiButton(1, width / 2 - 100, height / 4 + 120 + off, StatCollector::translateToLocal("menu.returnToMenu")));
+	if (mc->isMultiplayerWorld())
+		controlList[0]->displayString = StatCollector::translateToLocal("menu.disconnect");
+	controlList.push_back(new GuiButton(4, width / 2 - 100, height / 4 + 24 + off, StatCollector::translateToLocal("menu.returnToGame")));
+	controlList.push_back(new GuiButton(0, width / 2 - 100, height / 4 + 96 + off, StatCollector::translateToLocal("menu.options")));
+#if !defined(DSI_NTR_BUILD)
+	controlList.push_back(new GuiButton(5, width / 2 - 100, height / 4 + 48 + off, 98, 20, StatCollector::translateToLocal("gui.achievements")));
+	controlList.push_back(new GuiButton(6, width / 2 + 2,   height / 4 + 48 + off, 98, 20, StatCollector::translateToLocal("gui.stats")));
+#endif
+	if (dsiLanButtonShown())
+		controlList.push_back(new GuiButton(7, width / 2 - 100, height / 4 + 72 + off, dsiLanButtonLabel()));
+}
+
+void GuiIngameMenu::onGuiClosed()
+{
+#if PLATFORM_DSI
+	// Real-hardware evidence (a debug.log's resident-texture dump, taken
+	// mid-gameplay with the achievements screen open): legacy/title.png
+	// (16KB) showed up still resident well after the pause menu that drew it
+	// (drawScreen()'s legacyPause branch above, legacyDrawTitleTexture())
+	// had closed -- nothing here ever released it, unlike world entry
+	// (ClientPlatformPolicy_DSI.cpp's releaseWorldEntryAssets(), which drops
+	// this exact texture once for the same reason) and unlike GuiMainMenu's
+	// own mode-switch release. Every later re-pause reloads it fresh
+	// regardless (legacyDrawTitleTexture() always re-fetches by path), so
+	// nothing is cached by keeping it -- it was just sitting there eating
+	// into the 512KB budget gameplay's own terrain/items/icons/mob-skin
+	// textures compete for, and into whatever screen gets opened from this
+	// one (achievement/bg.png failed to upload in that same log, immediately
+	// after this menu's "Achievements" button). Same pattern as
+	// GuiAchievements::onGuiClosed()'s own release of achievement/bg.png.
+	//
+	// A second, follow-up log (taken after the fix above alone) still showed
+	// the same class of flicker, this time via a different leak: this
+	// screen's "Help & Options" button opens LegacyOptionsScreen, whose
+	// checkbox controls (LegacyOptionCheckbox.cpp's module-level g_tickBox/
+	// g_tickBoxHovered/g_tick) load legacy/tick.png, tickbox.png and
+	// tickbox_hovered.png -- and LegacyOptionsScreen has no onGuiClosed() of
+	// its own, so those three stayed resident too, the exact same way
+	// title.png did before this function existed. returnToParent() always
+	// routes back through this screen before gameplay resumes (confirmed:
+	// LegacyOptionsScreen's parentScreen in the pause flow is this
+	// GuiIngameMenu, never straight to the 3D world), so releasing all four
+	// textures here, in the one place every mid-game legacy menu detour
+	// funnels back through, covers the whole group instead of chasing each
+	// sub-screen individually.
+	if (mc != nullptr && mc->renderEngine != nullptr)
+	{
+		mc->renderEngine->releaseTexture(legacyUiTitleResourcePath());
+		mc->renderEngine->releaseTexture("/legacy/tick.png");
+		mc->renderEngine->releaseTexture("/legacy/tickbox.png");
+		mc->renderEngine->releaseTexture("/legacy/tickbox_hovered.png");
+	}
+#endif
+}
+
+void GuiIngameMenu::syncLegacySelection()
+{
+	if (selectedControlIndex < 0 || selectedControlIndex >= static_cast<int_t>(controlList.size()) ||
+		controlList[selectedControlIndex] == nullptr || !controlList[selectedControlIndex]->enabled ||
+		!controlList[selectedControlIndex]->enabled2)
+	{
+		selectedControlIndex = legacyFirstSelectableButton(controlList);
+	}
+	legacyApplyMenuSelection(controlList, hoveredControlIndex >= 0 ? -1 : selectedControlIndex);
+}
+
+void GuiIngameMenu::moveLegacySelection(int_t direction)
+{
+	if (hoveredControlIndex >= 0)
+		return;
+	syncLegacySelection();
+	const int_t previous = selectedControlIndex;
+	selectedControlIndex = legacyNextSelectableButton(controlList, selectedControlIndex, direction);
+	legacyApplyMenuSelection(controlList, selectedControlIndex);
+	if (selectedControlIndex != previous && mc != nullptr && mc->sndManager != nullptr)
+		mc->sndManager->playSoundFX("random.focus", 1.0f, 1.0f);
+}
+
+void GuiIngameMenu::activateLegacySelection()
+{
+	syncLegacySelection();
+	const int_t targetIndex = hoveredControlIndex >= 0 ? hoveredControlIndex : selectedControlIndex;
+	if (targetIndex < 0 || targetIndex >= static_cast<int_t>(controlList.size()))
+		return;
+	if (mc != nullptr && mc->sndManager != nullptr)
+		mc->sndManager->playSoundFX("random.action", 1.0f, 1.0f);
+	actionPerformed(controlList[targetIndex]);
+}
+
+void GuiIngameMenu::keyTyped(char_t c, int_t key)
+{
+	const bool legacyPause = mc != nullptr && mc->gameSettings != nullptr && mc->gameSettings->legacyUI;
+	if (legacyPause)
+	{
+#if !PLATFORM_PS2 && !PLATFORM_WII
+		if (key == lwjgl::Keyboard::KEY_UP)
+		{
+			moveLegacySelection(-1);
+			return;
+		}
+		if (key == lwjgl::Keyboard::KEY_DOWN)
+		{
+			moveLegacySelection(1);
+			return;
+		}
+		if (key == lwjgl::Keyboard::KEY_RETURN)
+		{
+			activateLegacySelection();
+			return;
+		}
+#endif
+	}
+	GuiScreen::keyTyped(c, key);
+}
+
+void GuiIngameMenu::actionPerformed(GuiButton *button)
+{
+	if (button->id == 0)
+	{
+		if (mc->gameSettings != nullptr && mc->gameSettings->legacyUI)
+			mc->displayGuiScreen(new LegacyHelpOptions(this, mc->gameSettings, LegacyOptionsBackgroundMode::PausedWorld));
+		else
+			mc->displayGuiScreen(new GuiOptions(this, mc->gameSettings));
+	}
+	if (button->id == 1)
+	{
+		mc->statFileWriter->readStat(StatList::leaveGameStat, 1);
+		if (mc->isMultiplayerWorld())
+			mc->theWorld->sendQuittingDisconnectingPacket();
+		mc->changeWorld1(nullptr);
+		mc->displayGuiScreen(new GuiMainMenu());
+	}
+	if (button->id == 4)
+	{
+		closeLegacyPause();
+	}
+#if !defined(DSI_NTR_BUILD)
+	if (button->id == 5)
+	{
+		mc->displayGuiScreen(new GuiAchievements(mc->statFileWriter));
+	}
+	if (button->id == 6)
+	{
+		mc->displayGuiScreen(new GuiStats(this, mc->statFileWriter));
+	}
+#endif
+#if PLATFORM_DSI && (!defined(DSI_NTR_BUILD) || defined(DSI_NTR_NET))
+	if (button->id == 7)
+	{
+		mc->displayGuiScreen(new GuiDsiLanHost(this));
+	}
+#endif
+}
+
+void GuiIngameMenu::closeLegacyPause()
+{
+	if (mc == nullptr)
+		return;
+	mc->displayGuiScreen(nullptr);
+	mc->setIngameFocus();
+}
+
+void GuiIngameMenu::handleSpecializedMenuInput()
+{
+#if PLATFORM_PS2
+	const bool legacyPause = mc != nullptr && mc->gameSettings != nullptr && mc->gameSettings->legacyUI;
+	if (!legacyPause)
+		return;
+
+	// Consume PS2 pause navigation before GuiScreen::handleInput() runs any
+	// generic console helpers. platformTextInputSnapshot() consumes the latched
+	// pressed bits, so the specialized owner must be first in the chain.
+	const PlatformTextInputSnapshot pad = platformTextInputSnapshot(platformMenuPad());
+	if (!pad.connected)
+		return;
+	if (!legacyPauseInputDelayElapsed(legacyPauseOpenedAtMillis, System::currentTimeMillis()))
+		return;
+
+	// Start is also the gameplay button that opened this pause screen.  The
+	// opening edge can still be present in the PS2 pad latch on the first GUI
+	// frame, so do not let that same press immediately resume the game.  Rearm
+	// Start only after the player has physically released it once.
+	std::uint32_t pressed = pad.pressed;
+	if (ps2PauseStartReleaseLatch)
+	{
+		pressed &= ~PLATFORM_TEXT_ENTER;
+		if ((pad.held & PLATFORM_TEXT_ENTER) == 0)
+			ps2PauseStartReleaseLatch = false;
+	}
+
+	if ((pressed & (PLATFORM_TEXT_ENTER | PLATFORM_TEXT_CLOSE | PLATFORM_TEXT_SHIFT)) != 0)
+	{
+		if (mc->sndManager != nullptr)
+			mc->sndManager->playSoundFX("random.back", 1.0f, 1.0f);
+		closeLegacyPause();
+		return;
+	}
+
+	if ((pressed & PLATFORM_TEXT_UP) != 0)
+		moveLegacySelection(-1);
+	else if ((pressed & PLATFORM_TEXT_DOWN) != 0)
+		moveLegacySelection(1);
+
+	if ((pressed & PLATFORM_TEXT_TYPE) != 0)
+		activateLegacySelection();
+#endif
+}
+
+void GuiIngameMenu::updateScreen()
+{
+	GuiScreen::updateScreen();
+	updateCounter++;
+#if PLATFORM_DSI
+	// The save runs here, one step a tick (a chunk or two), instead of in
+	// drawScreen() on every frame it is drawn: written to the SD card a
+	// chunk takes 20-450 ms, and a save step per drawn frame made the pause
+	// screen hang for seconds (log 5c9b2e0b: a 1.3 s screen switch, a 2.4 s
+	// frame). The world is paused meanwhile, so nothing waits for it.
+	if (savePending && mc != nullptr && mc->theWorld != nullptr)
+		savePending = !mc->theWorld->isSafeToSave(updateCounter2++);
+#endif
+	const bool legacyPause = mc != nullptr && mc->gameSettings != nullptr && mc->gameSettings->legacyUI;
+	if (!legacyPause)
+		return;
+
+	syncLegacySelection();
+#if PLATFORM_WII || PLATFORM_DSI
+	// Same gap GuiMainMenu.cpp's updateScreen() already closed for DSi (see
+	// its PLATFORM_PS2 || PLATFORM_WII || PLATFORM_DSI branch): this screen's
+	// own D-pad/A/B handling was PS2-only (handleSpecializedMenuInput() above)
+	// or Wii-only (this block), so with legacyUI on -- which disables the
+	// generic Java UI keyboard navigation via usesSpecializedMenuNavigation()
+	// -- DSi's pause menu had no working input path at all. Real-hardware
+	// report: Start correctly opened/closed it (that goes through keyTyped()'s
+	// Escape handling instead, untouched by legacyUI), but D-pad/A/B inside it
+	// did nothing.
+	const PlatformTextInputSnapshot pad = platformTextInputSnapshot(platformMenuPad());
+	if (!legacyPauseInputDelayElapsed(legacyPauseOpenedAtMillis, System::currentTimeMillis()))
+		return;
+	if ((pad.pressed & PLATFORM_TEXT_UP) != 0)
+		moveLegacySelection(-1);
+	else if ((pad.pressed & PLATFORM_TEXT_DOWN) != 0)
+		moveLegacySelection(1);
+	// DSi's touch screen plays the same pointer role the Wiimote does here --
+	// see GuiMainMenu.cpp's updateScreen() for why this stays pointer-aware
+	// for both instead of unconditionally activating on A/tap.
+	if (!platformMenuPointerActive() && (pad.pressed & PLATFORM_TEXT_TYPE) != 0)
+		activateLegacySelection();
+	if ((pad.pressed & PLATFORM_TEXT_BACK) != 0)
+	{
+		if (mc->sndManager != nullptr)
+			mc->sndManager->playSoundFX("random.back", 1.0f, 1.0f);
+		mc->displayGuiScreen(nullptr);
+		mc->setIngameFocus();
+	}
+#endif
+}
+
+void GuiIngameMenu::drawScreen(int_t mouseX, int_t mouseY, float_t partialTick)
+{
+	const bool legacyPause = mc != nullptr && mc->gameSettings != nullptr && mc->gameSettings->legacyUI;
+	hoveredControlIndex = legacyPause ? legacyHoveredSelectableButton(controlList, mouseX, mouseY) : -1;
+	if (hoveredControlIndex >= 0)
+		selectedControlIndex = hoveredControlIndex;
+	if (legacyPause)
+	{
+		// Keep the paused world readable like Legacy Console instead of using
+		// Java's very dark 0xC0/0xD0 default overlay.
+		drawGradientRect(0, 0, width, height, legacyPauseOverlayTopColor(), legacyPauseOverlayBottomColor());
+
+		const LegacyMainMenuLayout layout = legacyMainMenuLayout(width, height, legacyPauseButtonCount() + (dsiLanButtonShown() ? 1 : 0));
+		if (!legacyDrawTitleTexture(mc, layout, width, zLevel, nullptr))
+			drawCenteredString(fontRenderer, "HERITAGE EDITION", width / 2, layout.titleY + 8, 0xffffff);
+
+#if PLATFORM_DSI
+		const bool saving = savePending;
+#else
+		bool saving = !mc->theWorld->isSafeToSave(updateCounter2++);
+#endif
+		if (saving || updateCounter < 20)
+		{
+			float_t f1 = ((float_t)(updateCounter % 10) + partialTick) / 10.0f;
+			f1 = MathHelper::sin(f1 * 3.1415927f * 2.0f) * 0.2f + 0.8f;
+			int_t k = (int_t)(255.0f * f1);
+			drawString(fontRenderer, "Saving level..", 8, height - 16, k << 16 | k << 8 | k);
+		}
+
+		syncLegacySelection();
+		drawLegacyMenuHints(fontRenderer, width, height, true);
+		GuiScreen::drawScreen(mouseX, mouseY, partialTick);
+		return;
+	}
+
+	drawDefaultBackground();
+#if PLATFORM_DSI
+	const bool saving = savePending;
+#else
+	bool saving = !mc->theWorld->isSafeToSave(updateCounter2++);
+#endif
+	if (saving || updateCounter < 20)
+	{
+		float_t f1 = ((float_t)(updateCounter % 10) + partialTick) / 10.0f;
+		f1 = MathHelper::sin(f1 * 3.1415927f * 2.0f) * 0.2f + 0.8f;
+		int_t k = (int_t)(255.0f * f1);
+		drawString(fontRenderer, "Saving level..", 8, height - 16, k << 16 | k << 8 | k);
+	}
+	drawCenteredString(fontRenderer, "Game menu", width / 2, 40, 0xffffff);
+	GuiScreen::drawScreen(mouseX, mouseY, partialTick);
+}

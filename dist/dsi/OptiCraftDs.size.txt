@@ -1,0 +1,35 @@
+/tmp/claude-0/-home-user-Dsi-prueba/cbde25f0-b78a-55cb-a2fd-3bda137cbbee/scratchpad/chk/src/dsi/build/OptiCraftDs.elf  :
+section                 size       addr
+.secure                 2048   33554432
+.crt0                    732   33556480
+.dldi                  16384   33557248
+.init                      8   33573632
+.text                2088904   33573640
+.fini                      8   35662544
+.rodata               351196   35662552
+.ARM.extab            116692   36013748
+ARM.exidx              73696   36130440
+.init_array              348   36204136
+.fini_array                4   36204484
+.ctors                     0   36204488
+.dtors                     0   36204488
+.eh_frame                  4   36204488
+.gcc_except_table          0   36204492
+.ewram                     0   36204492
+.data                  12548   36204492
+.tdata                     0   36217040
+.tbss                     48   36217040
+.dtcm                      0   50282496
+.itcm                  21304   16777216
+.sbss                    768   50282496
+.bss                  418816   36217040
+.noinit                    0   36635856
+.tls                      48   36635856
+.twl                     876   36635904
+.twl_bss                1716   36636780
+.twl_noinit                0   36638496
+.comment                  34          0
+.ARM.attributes           49          0
+Total               12424912
+
+

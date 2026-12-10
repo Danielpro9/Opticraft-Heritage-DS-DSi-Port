@@ -1,0 +1,57 @@
+// Plain-DS build: libstdc++'s <random> pulls the real <bits/ios_base.h> (and with it the
+// locale machinery ntr_iostream.h exists to avoid). The game uses std::mt19937 and
+// nothing else from it, so this is just that engine: the standard MT19937 recurrence.
+#pragma once
+#include <cstdint>
+#include <cstddef>
+
+namespace std
+{
+class mt19937
+{
+public:
+	typedef uint_fast32_t result_type;
+	static constexpr result_type default_seed = 5489u;
+	static constexpr result_type min() { return 0; }
+	static constexpr result_type max() { return 0xffffffffu; }
+
+	explicit mt19937(result_type value = default_seed) { seed(value); }
+	void seed(result_type value = default_seed)
+	{
+		state_[0] = static_cast<uint32_t>(value);
+		for (size_t i = 1; i < kN; ++i)
+			state_[i] = 1812433253u * (state_[i - 1] ^ (state_[i - 1] >> 30)) + static_cast<uint32_t>(i);
+		index_ = kN;
+	}
+	result_type operator()()
+	{
+		if (index_ >= kN)
+			twist();
+		uint32_t y = state_[index_++];
+		y ^= y >> 11;
+		y ^= (y << 7) & 0x9d2c5680u;
+		y ^= (y << 15) & 0xefc60000u;
+		y ^= y >> 18;
+		return y;
+	}
+	void discard(unsigned long long z)
+	{
+		while (z--)
+			(*this)();
+	}
+
+private:
+	static constexpr size_t kN = 624, kM = 397;
+	void twist()
+	{
+		for (size_t i = 0; i < kN; ++i)
+		{
+			const uint32_t y = (state_[i] & 0x80000000u) | (state_[(i + 1) % kN] & 0x7fffffffu);
+			state_[i] = state_[(i + kM) % kN] ^ (y >> 1) ^ ((y & 1u) ? 0x9908b0dfu : 0u);
+		}
+		index_ = 0;
+	}
+	uint32_t state_[kN];
+	size_t index_;
+};
+} // namespace std

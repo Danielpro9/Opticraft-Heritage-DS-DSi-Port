@@ -1,0 +1,8243 @@
+#if defined(DSI_PLATFORM)
+#include "platform/PlatformConfig.h"
+#if PLATFORM_DSI
+#include "dsi/system/DsiFramePhases.h"
+#endif
+#include "dsi/net/DsiLanHooks.h"
+#endif
+#include <typeinfo>
+#include "World.h"
+#include "Config.h"
+#include "WorldGenProfile.h"
+#include "dsi/DsiEarlyInit.h"
+#include "platform/Log.h"
+#include "platform/WorldLoadTrace.h"
+#include "platform/Diagnostics.h"
+#include "platform/PlatformTuning.h"
+#if PLATFORM_PC_LEGACY
+#include "pc/world/PcLegacyTickScheduler.h"
+#endif
+#if PLATFORM_PROFILE_STREAMING && MC_LOG_LEVEL >= 2
+// Defined in client/Minecraft.cpp; see the matching comment in ChunkProvider.cpp
+// for the sibling counters this timer family belongs to. TickUpdates() is the last
+// unmeasured piece of World::tick() -- populate/lighting/unloadSave together cannot
+// account for the observed 1.7-1.9s "world" spikes, and this is the one call in
+// tick() with no time bound at all: it drains up to 1000 scheduled updates per
+// call (see World::TickUpdates below), each of which can run an arbitrary
+// Block::updateTick() and schedule more.
+// scheduledTickTreeSet.size() sampled right before TickUpdates() drains it --
+// confirms whether a tickUpdates spike is the 1000-per-call cap saturating.
+// Around SpawnerAnimals::performSpawning() below -- the next untimed candidate
+// once populate/lighting/unloadSave/tickUpdates all measured near-zero during
+// the observed "world" spikes.
+// mobSpawn also measured near-zero, which exonerates every named sub-phase of
+// World::tick() -- yet the "world" bucket itself still showed 1.7-1.9s spikes
+// (2026-08-12 log). The one call left inside tick() with no timer at all is
+// saveWorld() -> saveLevel(), gated behind autosavePeriod rather than firing
+// every tick, which is exactly why it evaded the earlier per-tick suspects.
+// Split into its two halves (World.cpp's saveLevel(), below) since it's not
+// yet known which one is actually expensive on console storage.
+//
+// Follow-up (real-hardware report, later round): the "1000-per-call cap" this
+// comment describes is no longer a fixed vanilla constant -- it is
+// PLATFORM_MAX_SCHEDULED_TICK_UPDATES (see TickUpdates() below), DSi-tuned
+// tighter (100) once 80-190ms worldTick spikes matching this same saturating-
+// cap theory showed up on that platform specifically. This comment's own
+// 2026-08-12 investigation predates that change and still accurately
+// describes vanilla/PS2's behaviour (still capped at 1000 there).
+#endif
+
+#include <limits>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include "EntityLiving.h"
+#include <unordered_set>
+#include <vector>
+#if PLATFORM_RANDOM_TICK_PROFILE_INTERVAL > 0
+#include <cstdio> // the randomBlocks per-branch breakdown
+#endif
+
+#include "java/System.h"
+#include "java/Arithmetic.h"
+#include "IBlockAccess.h"
+#include "WorldProvider.h"
+#include "WorldType.h"
+#include "WorldHeight.h"
+#include "WorldInfo.h"
+#include "WorldSettings.h"
+#include "MapStorage.h"
+#include "ISaveHandler.h"
+#include "ChunkProvider.h"
+#include "EntityPlayer.h"
+#include "ChunkProviderLoadOrGenerate.h"
+#include "MathHelper.h"
+#include "IChunkProvider.h"
+#include "SpawnListEntry.h"
+#include "IProgressUpdate.h"
+#include "Chunk.h"
+#include "ChunkPosition.h"
+#include "ExtendedBlockStorage.h"
+#include "Material.h"
+#include "Block.h"
+#include "BlockGrass.h"
+#include "BlockTallGrass.h"
+#include "BlockVine.h"
+#include "IWorldAccess.h"
+#include "EnumSkyBlock.h"
+#include "Vec3D.h"
+#include "VillageCollection.h"
+#include "VillageSiege.h"
+#include "Entity.h"
+#include "AxisAlignedBB.h"
+#include "WorldChunkManager.h"
+#include "RegionFileCache.h"
+#include "BiomeGenBase.h"
+#include "NextTickListEntry.h"
+#include "TileEntity.h"
+#include "ThreadedFileIOBase.h"
+#include "BlockFire.h"
+#include "BlockFluid.h"
+#include "Explosion.h"
+#include "MetadataChunkBlock.h"
+#include "SpawnerAnimals.h"
+#include "EntityMob.h"
+#include "EntityCreature.h"
+#include "EntityAnimal.h"
+#include "EntityWaterMob.h"
+#include "ChunkCoordIntPair.h"
+#include "EntityLightningBolt.h"
+#include "ChunkCache.h"
+#include "PathFinder.h"
+#include "ChunkCoordinates.h"
+#include "MovingObjectPosition.h"
+#include "PathEntity.h"
+#include "MapDataBase.h"
+#include "NBTTagCompound.h"
+#include "EnumCreatureType.h"
+#include "Container.h"
+#include "IInventory.h"
+#include "ItemStack.h"
+#include "EnumStatus.h"
+#include "IChunkLoader.h"
+#include "BlockLeaves.h"
+#include "client/Minecraft.h"
+#include "platform/PlatformCompat.h"
+#include "platform/Profiler.h"
+#include "platform/WorkProfiler.h"
+#include "platform/ExtendedProfiler.h"
+#if PLATFORM_FAST_BLOCK_COLLISIONS || PLATFORM_EARLY_COLLISION_EXIT || PLATFORM_FLOAT_COLLISION_SWEEP
+#include "platform/world/PlatformBlockCollisionSweeper.h"
+#include "platform/world/StreamingFrameBudget.h"
+#include "dsi/system/DsiActivity.h"
+#if PLATFORM_DSI
+extern bool g_dsiCollidableEntitySeen; // Chunk.cpp
+#endif
+#endif
+
+#if PLATFORM_DSI
+// dsiFloodLight()'s cached chunk window belongs to this world (nullptr: none);
+// cleared when that world goes, so a new one at the same address cannot
+// reuse its chunk pointers.
+static const World *g_dsiFloodWindowWorld = nullptr;
+#endif
+
+#if PLATFORM_BOUNDED_WORLD
+static int_t platformFindTopSpawnBlockY(World *world, int_t x, int_t z)
+{
+    // Find the highest solid block at the chosen spawn column. Vanilla Beta
+    // keeps SpawnY around 64 and lets the player fall/resolve collision, but a
+    // bounded chunk cache can delay player ticking. A resolved surface Y
+    // prevents the player from appearing far above the terrain while the world
+    // finishes loading.
+    for (int_t y = WorldHeight::MAX_Y; y >= 0; --y)
+    {
+        int_t id = world->getBlockId(x, y, z);
+        if (id <= 0)
+            continue;
+
+        Block *block = Block::blocksList[id];
+        if (block != nullptr && block->blockMaterial != nullptr && block->blockMaterial->getIsSolid())
+            return y;
+    }
+
+    return 64;
+}
+#endif
+
+// Static initialization
+int World::lightingUpdatesScheduled = 0;
+static constexpr int_t UPDATE_LCG_INCREMENT = 1013904223;
+
+static std::uint64_t packChunkCoordKey(int_t x, int_t z)
+{
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32)
+         | static_cast<std::uint32_t>(z);
+}
+
+static int_t unpackChunkCoordX(std::uint64_t key)
+{
+    return JavaArithmetic::intFromBits(static_cast<uint_t>(key >> 32));
+}
+
+static int_t unpackChunkCoordZ(std::uint64_t key)
+{
+    return JavaArithmetic::intFromBits(static_cast<uint_t>(key));
+}
+
+// Java's World only drops references to removed entities and lets the GC decide when
+// to destroy them.  Minecraft keeps independent strong references to the local player
+// and camera, so the C++ World must not delete either object while those references are
+// still active.
+static bool isActiveClientEntity(Entity *entity)
+{
+    Minecraft *mc = Minecraft::getMinecraft();
+    return mc != nullptr &&
+           (static_cast<void *>(mc->thePlayer) == static_cast<void *>(entity) ||
+            static_cast<void *>(mc->renderViewEntity) == static_cast<void *>(entity));
+}
+
+static void deleteWorldOwnedEntity(Entity *entity)
+{
+#ifdef DSI_PLATFORM
+    // A dangling pointer left in one of the world's lists (a crash on the DSi in
+    // ~World with a null call: "game: tick", dimension change on a server) is
+    // skipped, not deleted a second time.
+    if (!Entity::dsiIsLive(entity))
+        return;
+#endif
+    if (!isActiveClientEntity(entity))
+        delete entity;
+}
+
+static void pushUniqueTileEntity(std::vector<TileEntity *> &list, TileEntity *tileEntity)
+{
+    if (tileEntity != nullptr && std::find(list.begin(), list.end(), tileEntity) == list.end())
+        list.push_back(tileEntity);
+}
+
+void World::notifyTileEntityRenderersRemoved(TileEntity *tileEntity)
+{
+    if (tileEntity == nullptr)
+        return;
+    for (IWorldAccess *access : worldAccesses)
+        access->doNothingWithTileEntity(tileEntity->xCoord, tileEntity->yCoord, tileEntity->zCoord, tileEntity);
+}
+
+void World::detachTileEntityForChunkUnload(TileEntity *tileEntity)
+{
+    if (tileEntity == nullptr)
+        return;
+    notifyTileEntityRenderersRemoved(tileEntity);
+    loadedTileEntityList.erase(std::remove(loadedTileEntityList.begin(), loadedTileEntityList.end(), tileEntity), loadedTileEntityList.end());
+    tileEntitiesToAdd.erase(std::remove(tileEntitiesToAdd.begin(), tileEntitiesToAdd.end(), tileEntity), tileEntitiesToAdd.end());
+}
+
+// Java kept a removed TileEntity alive for as long as an open GuiFurnace/
+// GuiChest referenced it: the container went on writing into an object the
+// world no longer owned, and the player was eventually kicked out by the
+// isUsableByPlayer() check in EntityPlayer::onUpdate. Here the same removal
+// frees the object -- along with the ItemStacks it owns -- so every path that
+// deletes a TileEntity has to close the screens pointing at it FIRST, while the
+// pointer is still dereferenceable. Otherwise the next isUsableByPlayer() runs
+// through a freed vtable (the Wii ISI / PS2 unaligned-PC crashes) and, when it
+// happens to survive, Chunk::getChunkBlockTileEntity quietly manufactures an
+// empty replacement -- which is what looked like "the furnace ate my items".
+void World::closeContainersUsing(TileEntity *tileEntity)
+{
+    IInventory *iinventory = dynamic_cast<IInventory *>(tileEntity);
+    if (iinventory == nullptr)
+        return;
+    for (EntityPlayer *player : playerEntities)
+    {
+        if (player == nullptr || player->craftingInventory == nullptr)
+            continue;
+        if (player->craftingInventory == player->inventorySlots)
+            continue;
+        if (player->craftingInventory->usesInventory(iinventory))
+            player->closeScreen();
+    }
+}
+
+
+WorldChunkManager* World::getWorldChunkManager()
+{
+    return worldProvider->worldChunkMgr;
+}
+
+World::~World()
+{
+#if PLATFORM_DSI
+    if (g_dsiFloodWindowWorld == this)
+        g_dsiFloodWindowWorld = nullptr;
+#endif
+    // The same object can appear in the world list, a chunk list and an unload
+    // queue.  Destroy each allocation once, after providers no longer use it.
+    std::unordered_set<Entity *> entities;
+    entities.insert(loadedEntityList.begin(), loadedEntityList.end());
+    entities.insert(unloadedEntityList.begin(), unloadedEntityList.end());
+    entities.insert(weatherEffects.begin(), weatherEffects.end());
+    entities.insert(playerEntities.begin(), playerEntities.end());
+
+    std::unordered_set<TileEntity *> tileEntities;
+    tileEntities.insert(loadedTileEntityList.begin(), loadedTileEntityList.end());
+    tileEntities.insert(tileEntitiesToAdd.begin(), tileEntitiesToAdd.end());
+
+    delete pathfinderCache;
+    pathfinderCache = nullptr;
+
+    delete chunkProvider;
+    chunkProvider = nullptr;
+
+    for (Entity *entity : entities)
+        deleteWorldOwnedEntity(entity);
+    for (TileEntity *tileEntity : tileEntities)
+        delete tileEntity;
+    // lightingToUpdate now holds MetadataChunkBlock by value; nothing to free.
+    for (NextTickListEntry *entry : scheduledTickTreeSet)
+        delete entry;
+#if PLATFORM_PC_LEGACY
+    delete pcLegacyTickScheduler;
+    pcLegacyTickScheduler = nullptr;
+#endif
+
+    delete villageSiegeObj;
+    villageSiegeObj = nullptr;
+    delete villageCollectionObj;
+    villageCollectionObj = nullptr;
+    delete worldProvider;
+    delete worldInfo;
+    if (ownsMapStorage)
+        delete mapStorage;
+    if (ownsSaveHandler)
+        delete saveHandler;
+}
+
+World::World(ISaveHandler* saveHandler, const jstring& name, WorldProvider* worldProvider, long_t seed)
+{
+    scheduledUpdatesAreImmediate = false;
+    lightingToUpdate.clear();
+    loadedEntityList.clear();
+#if PLATFORM_DSI
+    ++loadedEntityEpoch;
+#endif
+    entityCountsDirty = true;
+    unloadedEntityList.clear();
+    scheduledTickTreeSet.clear();
+    scheduledTickSet.clear();
+    loadedTileEntityList.clear();
+    tileEntitiesToAdd.clear();
+    playerEntities.clear();
+    weatherEffects.clear();
+    field_1019_F = 0xffffffL;
+    skylightSubtracted = 0;
+    thunderTime = 0;
+    field_27172_i = 0;
+    editingBlocks = false;
+    lockTimestamp = System::currentTimeMillis();
+    autosavePeriod = PLATFORM_AUTOSAVE_PERIOD_TICKS;
+    isNewWorld = false;
+    worldAccesses.clear();
+    collidingBoundingBoxes.clear();
+    lightingUpdatesCounter = 0;
+    spawnHostileMobs = true;
+    spawnPeacefulMobs = true;
+    positionsToUpdate.clear();
+    soundCounter = rand.nextInt(12000);
+    entitiesWithinAABBExcludingEntity.clear();
+    multiplayerWorld = false;
+    
+    this->saveHandler = saveHandler;
+    this->worldInfo = new WorldInfo(seed, name);
+    this->worldProvider = worldProvider;
+    this->mapStorage = new MapStorage(saveHandler);
+    this->villageCollectionObj = new VillageCollection(this);
+    this->villageSiegeObj = new VillageSiege(this);
+    
+    WorldGenProfile::applyWorldInfo(this->worldInfo, this->worldProvider != nullptr ? this->worldProvider->worldType : 0);
+    worldProvider->registerWorld(this);
+    chunkProvider = getChunkProvider();
+    calculateInitialSkylight();
+    initializeWeatherStrengths();
+}
+
+World::World(World* world, WorldProvider* worldProvider)
+{
+    scheduledUpdatesAreImmediate = false;
+    lightingToUpdate.clear();
+    loadedEntityList.clear();
+#if PLATFORM_DSI
+    ++loadedEntityEpoch;
+#endif
+    entityCountsDirty = true;
+    unloadedEntityList.clear();
+    scheduledTickTreeSet.clear();
+    scheduledTickSet.clear();
+    loadedTileEntityList.clear();
+    tileEntitiesToAdd.clear();
+    playerEntities.clear();
+    weatherEffects.clear();
+    field_1019_F = 0xffffffL;
+    skylightSubtracted = 0;
+    thunderTime = 0;
+    field_27172_i = 0;
+    editingBlocks = false;
+    lockTimestamp = System::currentTimeMillis();
+    autosavePeriod = PLATFORM_AUTOSAVE_PERIOD_TICKS;
+    isNewWorld = false;
+    worldAccesses.clear();
+    collidingBoundingBoxes.clear();
+    lightingUpdatesCounter = 0;
+    spawnHostileMobs = true;
+    spawnPeacefulMobs = true;
+    naturalMobSpawningEnabled = world->naturalMobSpawningEnabled;
+    positionsToUpdate.clear();
+    soundCounter = rand.nextInt(12000);
+    entitiesWithinAABBExcludingEntity.clear();
+    multiplayerWorld = false;
+    
+    this->lockTimestamp = world->lockTimestamp;
+    this->saveHandler = world->saveHandler;
+    this->ownsSaveHandler = world->ownsSaveHandler;
+    world->ownsSaveHandler = false;
+    this->worldInfo = new WorldInfo(world->worldInfo);
+    this->mapStorage = new MapStorage(saveHandler);
+    this->worldProvider = worldProvider;
+    this->villageCollectionObj = new VillageCollection(this);
+    this->villageSiegeObj = new VillageSiege(this);
+    
+    WorldGenProfile::applyWorldInfo(this->worldInfo, this->worldProvider != nullptr ? this->worldProvider->worldType : 0);
+    worldProvider->registerWorld(this);
+    chunkProvider = getChunkProvider();
+    calculateInitialSkylight();
+    initializeWeatherStrengths();
+}
+
+void World::setMapStorage(MapStorage *storage)
+{
+    if (ownsMapStorage)
+        delete mapStorage;
+    mapStorage = storage;
+    ownsMapStorage = false;
+}
+
+World::World(ISaveHandler* saveHandler, const jstring& name, WorldSettings* settings)
+    : World(saveHandler, name, settings, nullptr)
+{
+}
+
+World::World(ISaveHandler* saveHandler, const jstring& name, WorldSettings* settings, WorldProvider* worldProvider)
+{
+    WORLD_LOAD_STAGE("World ctor");
+    WorldLoadTrace::step("fields");
+    scheduledUpdatesAreImmediate = false;
+    lightingToUpdate.clear();
+    loadedEntityList.clear();
+#if PLATFORM_DSI
+    ++loadedEntityEpoch;
+#endif
+    entityCountsDirty = true;
+    unloadedEntityList.clear();
+    scheduledTickTreeSet.clear();
+    scheduledTickSet.clear();
+    loadedTileEntityList.clear();
+    tileEntitiesToAdd.clear();
+    playerEntities.clear();
+    weatherEffects.clear();
+    field_1019_F = 0xffffffL;
+    skylightSubtracted = 0;
+    thunderTime = 0;
+    field_27172_i = 0;
+    editingBlocks = false;
+    lockTimestamp = System::currentTimeMillis();
+    autosavePeriod = PLATFORM_AUTOSAVE_PERIOD_TICKS;
+    isNewWorld = false;
+    worldAccesses.clear();
+    collidingBoundingBoxes.clear();
+    lightingUpdatesCounter = 0;
+    spawnHostileMobs = true;
+    spawnPeacefulMobs = true;
+    positionsToUpdate.clear();
+    soundCounter = rand.nextInt(12000);
+    entitiesWithinAABBExcludingEntity.clear();
+    multiplayerWorld = false;
+
+    this->saveHandler = saveHandler;
+    WorldLoadTrace::step("mapStorage");
+    this->mapStorage = new MapStorage(saveHandler);
+    WorldLoadTrace::step("loadWorldInfo");
+    this->worldInfo = saveHandler->loadWorldInfo();
+    this->isNewWorld = (this->worldInfo == nullptr);
+
+    WorldLoadTrace::step("worldProvider");
+    if (worldProvider != nullptr)
+    {
+        this->worldProvider = worldProvider;
+    }
+    else if (this->worldInfo != nullptr && this->worldInfo->getDimension() != 0)
+    {
+        this->worldProvider = WorldProvider::getProviderForDimension(this->worldInfo->getDimension());
+    }
+    else
+    {
+        this->worldProvider = WorldProvider::getProviderForDimension(0);
+    }
+
+    WorldLoadTrace::step("worldInfo");
+    bool newWorld = false;
+    if (this->worldInfo == nullptr)
+    {
+        this->worldInfo = new WorldInfo(settings, name);
+        newWorld = true;
+    }
+    else
+    {
+        this->worldInfo->setWorldName(name);
+    }
+
+    WorldLoadTrace::step("villages");
+    this->villageCollectionObj = new VillageCollection(this);
+    this->villageSiegeObj = new VillageSiege(this);
+    WorldLoadTrace::step("registerWorld");
+    WorldGenProfile::applyWorldInfo(this->worldInfo, this->worldProvider != nullptr ? this->worldProvider->worldType : 0);
+    this->worldProvider->registerWorld(this);
+    WorldLoadTrace::step("chunkProvider");
+    this->chunkProvider = getChunkProvider();
+
+    WorldLoadTrace::step("initialSpawn");
+    if (newWorld)
+        getInitialSpawnLocation();
+
+    WorldLoadTrace::step("initialSkylight");
+    calculateInitialSkylight();
+    WorldLoadTrace::step("weather");
+    initializeWeatherStrengths();
+}
+
+World::World(ISaveHandler* saveHandler, const jstring& name, long_t seed)
+    : World(saveHandler, name, seed, nullptr)
+{
+}
+
+World::World(ISaveHandler* saveHandler, const jstring& name, long_t seed, WorldProvider* worldProvider)
+{
+    WORLD_LOAD_STAGE("World ctor");
+    WorldLoadTrace::step("fields");
+    scheduledUpdatesAreImmediate = false;
+    lightingToUpdate.clear();
+    loadedEntityList.clear();
+#if PLATFORM_DSI
+    ++loadedEntityEpoch;
+#endif
+    entityCountsDirty = true;
+    unloadedEntityList.clear();
+    scheduledTickTreeSet.clear();
+    scheduledTickSet.clear();
+    loadedTileEntityList.clear();
+    tileEntitiesToAdd.clear();
+    playerEntities.clear();
+    weatherEffects.clear();
+    field_1019_F = 0xffffffL;
+    skylightSubtracted = 0;
+    thunderTime = 0;
+    field_27172_i = 0;
+    editingBlocks = false;
+    lockTimestamp = System::currentTimeMillis();
+    autosavePeriod = PLATFORM_AUTOSAVE_PERIOD_TICKS;
+    isNewWorld = false;
+    worldAccesses.clear();
+    collidingBoundingBoxes.clear();
+    lightingUpdatesCounter = 0;
+    spawnHostileMobs = true;
+    spawnPeacefulMobs = true;
+    positionsToUpdate.clear();
+    soundCounter = rand.nextInt(12000);
+    entitiesWithinAABBExcludingEntity.clear();
+    multiplayerWorld = false;
+    
+    this->saveHandler = saveHandler;
+    WorldLoadTrace::step("mapStorage");
+    this->mapStorage = new MapStorage(saveHandler);
+    WorldLoadTrace::step("loadWorldInfo");
+    this->worldInfo = saveHandler->loadWorldInfo();
+    this->isNewWorld = (this->worldInfo == nullptr);
+
+    WorldLoadTrace::step("worldProvider");
+    if (worldProvider != nullptr)
+    {
+        this->worldProvider = worldProvider;
+    }
+    else if (this->worldInfo != nullptr && this->worldInfo->getDimension() != 0)
+    {
+        this->worldProvider = WorldProvider::getProviderForDimension(this->worldInfo->getDimension());
+    }
+    else
+    {
+        this->worldProvider = WorldProvider::getProviderForDimension(0);
+    }
+    
+    WorldLoadTrace::step("worldInfo");
+    bool flag = false;
+    if (this->worldInfo == nullptr)
+    {
+        this->worldInfo = new WorldInfo(seed, name);
+        flag = true;
+    }
+    else
+    {
+        this->worldInfo->setWorldName(name);
+    }
+    
+    WorldLoadTrace::step("villages");
+    this->villageCollectionObj = new VillageCollection(this);
+    this->villageSiegeObj = new VillageSiege(this);
+    WorldLoadTrace::step("registerWorld");
+    WorldGenProfile::applyWorldInfo(this->worldInfo, this->worldProvider != nullptr ? this->worldProvider->worldType : 0);
+    this->worldProvider->registerWorld(this);
+    WorldLoadTrace::step("chunkProvider");
+    this->chunkProvider = getChunkProvider();
+    
+    WorldLoadTrace::step("initialSpawn");
+    if (flag)
+    {
+        getInitialSpawnLocation();
+    }
+    
+    WorldLoadTrace::step("initialSkylight");
+    calculateInitialSkylight();
+    WorldLoadTrace::step("weather");
+    initializeWeatherStrengths();
+}
+
+SpawnListEntry *World::getRandomMob(const EnumCreatureType &type, int_t x, int_t y, int_t z)
+{
+    if (chunkProvider == nullptr)
+        return nullptr;
+
+    std::vector<SpawnListEntry> *spawnList = chunkProvider->getPossibleCreatures(type, x, y, z);
+    if (spawnList == nullptr || spawnList->empty())
+        return nullptr;
+
+    int_t totalWeight = 0;
+    for (const SpawnListEntry &entry : *spawnList)
+        totalWeight += entry.spawnRarityRate;
+    if (totalWeight <= 0)
+        return nullptr;
+
+    int_t selection = rand.nextInt(totalWeight);
+    for (SpawnListEntry &entry : *spawnList)
+    {
+        selection -= entry.spawnRarityRate;
+        if (selection < 0)
+            return &entry;
+    }
+    return nullptr;
+}
+
+ChunkPosition *World::findClosestStructure(const jstring &name, int_t x, int_t y, int_t z)
+{
+    if (chunkProvider == nullptr)
+        return nullptr;
+    return chunkProvider->findClosestStructure(this, name, x, y, z);
+}
+
+IChunkProvider* World::createChunkProvider()
+{
+    return getChunkProvider();
+}
+
+IChunkProvider* World::getChunkProvider()
+{
+    IChunkLoader* chunkLoader = saveHandler->getChunkLoader(worldProvider);
+    return new ChunkProvider(this, chunkLoader, worldProvider->getChunkProvider());
+}
+
+void World::generateSpawnPoint()
+{
+    if (!worldProvider->canRespawnHere())
+    {
+        worldInfo->setSpawn(0, worldProvider->getAverageGroundLevel(), 0);
+        return;
+    }
+
+    findingSpawnPoint = true;
+    WORLD_LOAD_STAGE("generateSpawnPoint");
+
+#if PLATFORM_BOUNDED_WORLD
+    // Bounded console generators cannot afford vanilla's up-to-1000 synchronous
+    // chunk probes.  Keep the 1.2.5 biome-guided initial position, but cap the
+    // coordinate probes and resolve a safe local surface Y.
+#endif
+    WorldChunkManager *manager = worldProvider->worldChunkMgr;
+    std::vector<BiomeGenBase *> &spawnBiomes = manager->getBiomesToSpawnIn();
+    Random spawnRandom(getSeed());
+    WorldLoadTrace::step("findBiomePosition");
+#if defined(PS2_PLATFORM) || defined(DSI_PLATFORM)
+    ChunkPosition *position = manager->findBiomePosition(0, 0, 64, spawnBiomes, spawnRandom);
+#else
+    ChunkPosition *position = manager->findBiomePosition(0, 0, 256, spawnBiomes, spawnRandom);
+#endif
+
+    int_t spawnX = 0;
+    int_t spawnY = worldProvider->getAverageGroundLevel();
+    int_t spawnZ = 0;
+    if (position != nullptr)
+    {
+        spawnX = position->x;
+        spawnZ = position->z;
+        delete position;
+    }
+
+    if (isLimitedWorld())
+    {
+        if (spawnX < -100) spawnX = -100;
+        else if (spawnX > 100) spawnX = 100;
+        if (spawnZ < -100) spawnZ = -100;
+        else if (spawnZ > 100) spawnZ = 100;
+    }
+
+#if defined(PS2_PLATFORM) || defined(DSI_PLATFORM)
+    // Hardware PS2 cannot afford vanilla's synchronous spawn probing here.
+    // Every canCoordinateBeSpawn() can force another complete chunk generation
+    // before the loading screen is visible. Generate only the biome-guided
+    // candidate chunk and find the best spawn column inside that same 16x16.
+    //
+    // DSi real-hardware evidence this was missing: debug.log showed several
+    // runTick spikes of 5-10 SECONDS, each immediately preceded by dozens of
+    // back-to-back "generation step (BaseTerrain/Caves/Decorate)" lines for
+    // many different chunk coordinates in a row, every time (changeWorld...)
+    // -- exactly PS2's own comment's "every canCoordinateBeSpawn() can force
+    // another complete chunk generation" scenario, just reached through
+    // PLATFORM_BOUNDED_WORLD's own 8-attempt probe loop below (DSi's weaker
+    // fallback: bounded relative to vanilla's 1000 attempts, but each attempt
+    // can still fully generate a brand new chunk) instead of vanilla's path.
+    // DSi's ARM9 is strictly weaker than the PS2 EE this fix was written for
+    // (no FPU at all), so if generating dozens of chunks synchronously was
+    // already unaffordable there, it was never affordable here either -- this
+    // was simply never extended to DSI_PLATFORM when it was written, not
+    // deliberately scoped to PS2 only.
+    WorldLoadTrace::step("spawnCandidateChunk");
+    const int_t spawnChunkX = JavaArithmetic::intShr(spawnX, 4);
+    const int_t spawnChunkZ = JavaArithmetic::intShr(spawnZ, 4);
+    const int_t chunkWorldX = JavaArithmetic::intShl(spawnChunkX, 4);
+    const int_t chunkWorldZ = JavaArithmetic::intShl(spawnChunkZ, 4);
+    const int_t startLocalX = spawnX & 15;
+    const int_t startLocalZ = spawnZ & 15;
+
+    platformHardwareCheckpoint("before spawn candidate chunk");
+    Chunk *spawnChunk = getChunkFromChunkCoords(spawnChunkX, spawnChunkZ);
+    platformHardwareCheckpoint("after spawn candidate chunk");
+    if (spawnChunk != nullptr)
+    {
+        bool foundGrass = false;
+        int_t fallbackLocalX = startLocalX;
+        int_t fallbackLocalZ = startLocalZ;
+        int_t fallbackY = -1;
+
+        WorldLoadTrace::step("scanSpawnChunk");
+        for (int_t dz = 0; dz < 16 && !foundGrass; ++dz)
+        {
+            const int_t localZ = (startLocalZ + dz) & 15;
+            for (int_t dx = 0; dx < 16; ++dx)
+            {
+                const int_t localX = (startLocalX + dx) & 15;
+                const int_t surfaceY = spawnChunk->getHeightValue(localX, localZ) - 1;
+                if (surfaceY < 0 || surfaceY >= WorldHeight::HEIGHT)
+                    continue;
+
+                const int_t blockId = spawnChunk->getBlockID(localX, surfaceY, localZ);
+                if (blockId <= 0 || blockId >= Block::BLOCK_REGISTRY_SIZE)
+                    continue;
+
+                Block *block = Block::blocksList[blockId];
+                if (fallbackY < 0 && block != nullptr && block->blockMaterial != nullptr &&
+                    block->blockMaterial->getIsSolid())
+                {
+                    fallbackLocalX = localX;
+                    fallbackLocalZ = localZ;
+                    fallbackY = surfaceY;
+                }
+
+                if (blockId == Block::grass->blockID)
+                {
+                    spawnX = JavaArithmetic::intAdd(chunkWorldX, localX);
+                    spawnZ = JavaArithmetic::intAdd(chunkWorldZ, localZ);
+                    spawnY = surfaceY;
+                    foundGrass = true;
+                    break;
+                }
+            }
+        }
+
+        if (!foundGrass && fallbackY >= 0)
+        {
+            spawnX = JavaArithmetic::intAdd(chunkWorldX, fallbackLocalX);
+            spawnZ = JavaArithmetic::intAdd(chunkWorldZ, fallbackLocalZ);
+            spawnY = fallbackY;
+        }
+    }
+#elif PLATFORM_BOUNDED_WORLD
+    WorldLoadTrace::step("canCoordinateBeSpawn");
+    for (int_t attempts = 0; attempts < 8 && !worldProvider->canCoordinateBeSpawn(spawnX, spawnZ); ++attempts)
+    {
+		MC_LOG_DEBUG("world", "spawn probe %d at %d,%d\n", (int)attempts, (int)spawnX, (int)spawnZ);
+		spawnX = JavaArithmetic::intAdd(spawnX, spawnRandom.nextIntDifference(64));
+		spawnZ = JavaArithmetic::intAdd(spawnZ, spawnRandom.nextIntDifference(64));
+    }
+    WorldLoadTrace::step("findTopSpawnBlockY");
+    spawnY = platformFindTopSpawnBlockY(this, spawnX, spawnZ);
+#else
+    WorldLoadTrace::step("canCoordinateBeSpawn");
+    for (int_t attempts = 0; attempts < 1000 && !worldProvider->canCoordinateBeSpawn(spawnX, spawnZ); ++attempts)
+    {
+		spawnX = JavaArithmetic::intAdd(spawnX, spawnRandom.nextIntDifference(64));
+		spawnZ = JavaArithmetic::intAdd(spawnZ, spawnRandom.nextIntDifference(64));
+    }
+#endif
+
+    worldInfo->setSpawn(spawnX, spawnY, spawnZ);
+    findingSpawnPoint = false;
+}
+
+void World::getInitialSpawnLocation()
+{
+    generateSpawnPoint();
+}
+
+ChunkCoordinates *World::getEntrancePortalLocation()
+{
+    return worldProvider != nullptr ? worldProvider->getEntrancePortalLocation() : nullptr;
+}
+
+void World::setSpawnLocation()
+{
+    if (worldInfo->getSpawnY() <= 0)
+    {
+        worldInfo->setSpawnY(64);
+    }
+    
+    int x = worldInfo->getSpawnX();
+    int z = worldInfo->getSpawnZ();
+    int_t attempts = 0;
+
+    while (getFirstUncoveredBlock(x, z) == 0)
+    {
+        x = rand.nextIntOffset(x, 8);
+        z = rand.nextIntOffset(z, 8);
+        if (++attempts == 10000)
+            break;
+    }
+
+#if PLATFORM_BOUNDED_WORLD
+    worldInfo->setSpawnY(platformFindTopSpawnBlockY(this, x, z));
+#endif
+    
+    worldInfo->setSpawnX(x);
+    worldInfo->setSpawnZ(z);
+}
+
+int World::getFirstUncoveredBlock(int x, int z)
+{
+    int y = 63;
+    while (!isAirBlock(x, y + 1, z))
+    {
+        y++;
+    }
+    return getBlockId(x, y, z);
+}
+
+void World::emptyMethod1()
+{
+}
+
+void World::func_6464_c()
+{
+    emptyMethod1();
+}
+
+void World::spawnPlayerWithLoadedChunks(EntityPlayer* entityPlayer)
+{
+    try
+    {
+        NBTTagCompound* nbt = worldInfo->getPlayerNBTTagCompound();
+        if (nbt != nullptr)
+        {
+            entityPlayer->readFromNBT(nbt);
+            worldInfo->setPlayerNBTTagCompound(nullptr);
+        }
+        
+        int chunkX = JavaArithmetic::intShr(MathHelper::floor_double(entityPlayer->posX), 4);
+        int chunkZ = JavaArithmetic::intShr(MathHelper::floor_double(entityPlayer->posZ), 4);
+        if (ChunkProviderLoadOrGenerate* chunkProviderLoadOrGenerate = dynamic_cast<ChunkProviderLoadOrGenerate*>(chunkProvider))
+        {
+            chunkProviderLoadOrGenerate->setCurrentChunkOver(chunkX, chunkZ);
+        }
+        else if (ChunkProvider* chunkProviderMap = dynamic_cast<ChunkProvider*>(chunkProvider))
+        {
+            chunkProviderMap->setCurrentChunkOver(chunkX, chunkZ);
+        }
+        
+        entityJoinedWorld(entityPlayer);
+    }
+    catch (...)
+    {
+        // exception.printStackTrace();
+    }
+}
+
+void World::saveWorld(bool flag, IProgressUpdate* progressUpdate)
+{
+    if (!chunkProvider->canSave())
+    {
+        return;
+    }
+    
+    if (progressUpdate != nullptr)
+    {
+        progressUpdate->displaySavingString("Saving level");
+    }
+    
+    MC_LOG_DEBUG("save", "[world save] saveLevel begin\n");
+    saveLevel();
+    MC_LOG_DEBUG("save", "[world save] saveLevel end\n");
+    
+    if (progressUpdate != nullptr)
+    {
+        progressUpdate->displayLoadingString("Saving chunks");
+    }
+    
+    MC_LOG_DEBUG("save", "[world save] saveChunks begin full=%d\n", flag ? 1 : 0);
+    const bool chunksDone = chunkProvider->saveChunks(flag, progressUpdate);
+    MC_LOG_DEBUG("save", "[world save] saveChunks end full=%d done=%d\n",
+                 flag ? 1 : 0, chunksDone ? 1 : 0);
+}
+
+void World::saveLevel()
+{
+    checkSessionLock();
+#if PLATFORM_PROFILE_STREAMING && MC_LOG_LEVEL >= 2
+    const long_t saveInfoStartNs = System::nanoTime();
+#endif
+    saveHandler->saveWorldInfoAndPlayer(worldInfo, playerEntities);
+#if PLATFORM_PROFILE_STREAMING && MC_LOG_LEVEL >= 2
+    platformProfileSaveWorldInfo(System::nanoTime() - saveInfoStartNs);
+    const long_t mapStorageStartNs = System::nanoTime();
+#endif
+    mapStorage->saveAllData();
+#if PLATFORM_PROFILE_STREAMING && MC_LOG_LEVEL >= 2
+    platformProfileMapStorage(System::nanoTime() - mapStorageStartNs);
+#endif
+}
+
+bool World::saveAllChunks(int i)
+{
+    if (!chunkProvider->canSave())
+    {
+        return true;
+    }
+    
+    if (i == 0)
+    {
+        saveLevel();
+    }
+    
+    return chunkProvider->saveChunks(false, nullptr);
+}
+
+bool World::quickSaveWorld(int_t progressStage)
+{
+    return saveAllChunks(progressStage);
+}
+
+
+Chunk *World::getPopulationFastChunk(int_t x, int_t y, int_t z) const
+{
+    if (!populationFastPathActive)
+        return nullptr;
+    return populationRegionAccessor.getChunk(x, y, z);
+}
+
+#if PLATFORM_DSI
+namespace
+{
+// The chunk of chunk coordinates (cx, cz) straight from the provider's lookup
+// caches, null when they do not hold it or a redirect is in force (a chunk
+// being decorated in its own buffer, the population writer): the caller then
+// takes the general path. With it a block read is ~30 instructions; through
+// getChunkFromChunkCoords() -> provideChunk() -> Chunk::getBlockID() it was
+// ~130, and block reads were half of a lava spring's generation and a large
+// part of every mob's tick (ARM-emulated profiles).
+inline __attribute__((always_inline)) Chunk *dsiCachedChunk(World *world, IChunkProvider *provider,
+    ChunkProvider *&direct, IChunkProvider *&directOf, int_t cx, int_t cz)
+{
+    (void)world;
+    if (directOf != provider)
+    {
+        direct = dynamic_cast<ChunkProvider *>(provider);
+        directOf = provider;
+    }
+    return direct != nullptr ? direct->cachedChunk(cx, cz) : nullptr;
+}
+}
+#endif
+
+int World::getBlockId(int x, int y, int z)
+{
+#if PLATFORM_DSI
+    if (static_cast<unsigned>(y) < static_cast<unsigned>(WorldHeight::HEIGHT) && !chunkLocalDecoration.isActive() &&
+#if PLATFORM_POPULATION_BLOCK_WRITER
+        !populationRegionAccessor.isActive() &&
+#endif
+        !populationFastPathActive)
+    {
+        if (Chunk *chunk = dsiCachedChunk(this, chunkProvider, dsiDirectProvider, dsiDirectProviderOf, x >> 4, z >> 4))
+        {
+            const ExtendedBlockStorage *section = chunk->sectionAt(y >> 4);
+            return section != nullptr ? section->getExtBlockID(x & 0xf, y & 0xf, z & 0xf) : 0;
+        }
+    }
+#endif
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000)
+    {
+        return 0;
+    }
+    
+    if (y < 0)
+    {
+        return 0;
+    }
+    
+    if (y >= WorldHeight::HEIGHT)
+    {
+        return 0;
+    }
+
+    if (chunkLocalDecoration.isActive())
+        return chunkLocalDecoration.getBlockId(x, y, z);
+
+#if PLATFORM_POPULATION_BLOCK_WRITER
+    int_t populationBlockId = 0;
+    if (populationRegionAccessor.isActive() && populationRegionAccessor.tryGetBlockId(x, y, z, populationBlockId))
+    {
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::BlockRead, true);
+        return populationBlockId;
+    }
+#endif
+    if (populationFastPathActive)
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::BlockRead, false);
+
+    return getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4))->getBlockID(x & 0xf, y, z & 0xf);
+}
+
+int_t World::getBlockIdFast(ChunkLookupCache &cache, int_t x, int_t y, int_t z)
+{
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000)
+        return 0;
+    if (y < 0 || y >= WorldHeight::HEIGHT)
+        return 0;
+
+    // Both redirects mirror getBlockId() exactly, including re-checking them
+    // on every call -- see this function's own header comment on why neither
+    // is safe to fold into the cache below.
+    if (chunkLocalDecoration.isActive())
+        return chunkLocalDecoration.getBlockId(x, y, z);
+#if PLATFORM_POPULATION_BLOCK_WRITER
+    int_t populationBlockId = 0;
+    if (populationRegionAccessor.isActive() && populationRegionAccessor.tryGetBlockId(x, y, z, populationBlockId))
+    {
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::BlockRead, true);
+        return populationBlockId;
+    }
+#endif
+    if (populationFastPathActive)
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::BlockRead, false);
+
+    const int_t wantedChunkX = JavaArithmetic::intShr(x, 4);
+    const int_t wantedChunkZ = JavaArithmetic::intShr(z, 4);
+    if (!cache.has || cache.chunkX != wantedChunkX || cache.chunkZ != wantedChunkZ)
+    {
+        cache.chunkX = wantedChunkX;
+        cache.chunkZ = wantedChunkZ;
+        cache.chunk = getChunkFromChunkCoords(wantedChunkX, wantedChunkZ);
+        cache.has = true;
+    }
+    return cache.chunk != nullptr ? cache.chunk->getBlockID(x & 0xf, y, z & 0xf) : 0;
+}
+
+int_t World::getBlockLightOpacity(int_t x, int_t y, int_t z)
+{
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000 ||
+        y < 0 || y >= WorldHeight::HEIGHT)
+        return 0;
+
+    Chunk *chunk = getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+    return chunk != nullptr ? chunk->getBlockLightOpacity(x & 15, y, z & 15) : 0;
+}
+
+
+int_t World::func_48462_d(int_t x, int_t y, int_t z)
+{
+    return getBlockLightOpacity(x, y, z);
+}
+
+bool World::isAirBlock(int x, int y, int z)
+{
+    return getBlockId(x, y, z) == 0;
+}
+
+bool World::blockExists(int x, int y, int z)
+{
+    if (y < 0 || y >= WorldHeight::HEIGHT)
+    {
+        return false;
+    }
+    
+    return chunkExists(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+}
+
+bool World::doChunksNearChunkExist(int x, int y, int z, int range)
+{
+    return checkChunksExist(JavaArithmetic::intSub(x, range), JavaArithmetic::intSub(y, range), JavaArithmetic::intSub(z, range),
+        JavaArithmetic::intAdd(x, range), JavaArithmetic::intAdd(y, range), JavaArithmetic::intAdd(z, range));
+}
+
+bool World::checkChunksExist(int minX, int minY, int minZ, int maxX, int maxY, int maxZ)
+{
+    if (maxY < 0 || minY >= WorldHeight::HEIGHT)
+    {
+        return false;
+    }
+    
+    minX = JavaArithmetic::intShr(minX, 4);
+    minZ = JavaArithmetic::intShr(minZ, 4);
+    maxX = JavaArithmetic::intShr(maxX, 4);
+    maxZ = JavaArithmetic::intShr(maxZ, 4);
+    
+    for (int cx = minX; cx <= maxX; cx++)
+    {
+        for (int cz = minZ; cz <= maxZ; cz++)
+        {
+            if (!chunkExists(cx, cz))
+            {
+                return false;
+            }
+        }
+    }
+    
+    return true;
+}
+
+bool World::chunkExists(int chunkX, int chunkZ)
+{
+    return chunkProvider->chunkExists(chunkX, chunkZ);
+}
+
+Chunk *World::getChunkIfExists(int_t chunkX, int_t chunkZ)
+{
+    return chunkProvider != nullptr ? chunkProvider->getChunkIfExists(chunkX, chunkZ) : nullptr;
+}
+
+bool World::isChunkPopulationPendingForRendering(int_t chunkX, int_t chunkZ) const
+{
+#if PLATFORM_DEFER_MESH_DURING_POPULATE
+    if (chunkProvider == nullptr)
+        return false;
+
+    // Population rooted at any of these four chunks can write into (chunkX, chunkZ).
+    return chunkProvider->isChunkPopulationPending(chunkX, chunkZ) ||
+           chunkProvider->isChunkPopulationPending(chunkX - 1, chunkZ) ||
+           chunkProvider->isChunkPopulationPending(chunkX, chunkZ - 1) ||
+           chunkProvider->isChunkPopulationPending(chunkX - 1, chunkZ - 1);
+#else
+    (void)chunkX;
+    (void)chunkZ;
+    return false;
+#endif
+}
+
+bool World::isChunkInLoadRadius(int chunkX, int chunkZ)
+{
+#if PLATFORM_BOUNDED_WORLD
+    // Only the bounded ServerChunkCache knows its load radius; for other providers
+    // (PC, client, nether/sky) a missing chunk is never a deferred-generation case.
+    // The section builder asks this for every source chunk of every step:
+    // the cast is resolved once per provider instead of every call (the
+    // DSi's sample profile had ~1.5% of all time in dynamic_cast).
+    // Keyed on the object and its vtable, so a provider allocated where an
+    // old one of another type was cannot reuse that one's answer.
+    static IChunkProvider *s_castFrom = nullptr;
+    static const void *s_castVtable = nullptr;
+    static ChunkProvider *s_castTo = nullptr;
+    const void *vtable = chunkProvider != nullptr ? *reinterpret_cast<const void *const *>(chunkProvider) : nullptr;
+    if (chunkProvider != s_castFrom || vtable != s_castVtable)
+    {
+        s_castFrom = chunkProvider;
+        s_castVtable = vtable;
+        s_castTo = dynamic_cast<ChunkProvider*>(chunkProvider);
+    }
+    if (s_castTo != nullptr)
+        return s_castTo->canChunkExist(chunkX, chunkZ);
+#else
+    (void)chunkX; (void)chunkZ;
+#endif
+    return false;
+}
+
+bool World::isChunkResident(int_t chunkX, int_t chunkZ) const
+{
+    const int_t radius = worldProvider != nullptr ? worldProvider->getResidentChunkRadius() : -1;
+    return radius >= 0 &&
+           chunkX >= -radius && chunkX <= radius &&
+           chunkZ >= -radius && chunkZ <= radius;
+}
+
+bool World::isChunkRetainedByEntity(int_t chunkX, int_t chunkZ) const
+{
+#if PLATFORM_ENTITY_CHUNK_RETENTION
+    for (Entity *entity : loadedEntityList)
+    {
+        if (entity == nullptr || entity->isDead)
+            continue;
+
+        const int_t radius = entity->getChunkRetentionRadius();
+        if (radius < 0)
+            continue;
+
+        const int_t entityChunkX = MathHelper::floor_double(entity->posX * 0.0625);
+        const int_t entityChunkZ = MathHelper::floor_double(entity->posZ * 0.0625);
+        const long_t dx = static_cast<long_t>(chunkX) - static_cast<long_t>(entityChunkX);
+        const long_t dz = static_cast<long_t>(chunkZ) - static_cast<long_t>(entityChunkZ);
+        if (dx >= -radius && dx <= radius && dz >= -radius && dz <= radius)
+            return true;
+    }
+#else
+    (void)chunkX;
+    (void)chunkZ;
+#endif
+    return false;
+}
+
+bool World::isChunkRequiredByRetainedEntity(int_t chunkX, int_t chunkZ) const
+{
+#if PLATFORM_ENTITY_CHUNK_RETENTION
+    for (Entity *entity : loadedEntityList)
+    {
+        if (entity == nullptr || entity->isDead || entity->getChunkRetentionRadius() < 0)
+            continue;
+
+        const int_t entityChunkX = MathHelper::floor_double(entity->posX * 0.0625);
+        const int_t entityChunkZ = MathHelper::floor_double(entity->posZ * 0.0625);
+        if (chunkX == entityChunkX && chunkZ == entityChunkZ)
+            return true;
+    }
+#else
+    (void)chunkX;
+    (void)chunkZ;
+#endif
+    return false;
+}
+
+Chunk* World::getChunkFromBlockCoords(int x, int z)
+{
+    return getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+}
+
+Chunk* World::getChunkFromChunkCoords(int chunkX, int chunkZ)
+{
+    return chunkProvider->provideChunk(chunkX, chunkZ);
+}
+
+bool World::setBlockAndMetadata(int x, int y, int z, int blockId, int metadata)
+{
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000)
+    {
+        return false;
+    }
+    
+    if (y < 0)
+    {
+        return false;
+    }
+    
+    if (y >= WorldHeight::HEIGHT)
+    {
+        return false;
+    }
+
+    if (chunkLocalDecoration.isActive())
+        return chunkLocalDecoration.setBlock(x, y, z, blockId, metadata);
+
+#if PLATFORM_POPULATION_BLOCK_WRITER
+    Chunk *populationChunk = getPopulationFastChunk(x, y, z);
+    if (populationChunk != nullptr)
+    {
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::BlockWrite, true);
+        return populationChunk->setBlockIDWithMetadata(x & 0xf, y, z & 0xf, blockId, metadata);
+    }
+#endif
+    if (populationFastPathActive)
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::BlockWrite, false);
+
+    Chunk* chunk = getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+    return chunk->setBlockIDWithMetadata(x & 0xf, y, z & 0xf, blockId, metadata);
+}
+
+bool World::setBlock(int x, int y, int z, int blockId)
+{
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000)
+    {
+        return false;
+    }
+    
+    if (y < 0)
+    {
+        return false;
+    }
+    
+    if (y >= WorldHeight::HEIGHT)
+    {
+        return false;
+    }
+
+    if (chunkLocalDecoration.isActive())
+        return chunkLocalDecoration.setBlock(x, y, z, blockId, 0);
+
+#if PLATFORM_POPULATION_BLOCK_WRITER
+    Chunk *populationChunk = getPopulationFastChunk(x, y, z);
+    if (populationChunk != nullptr)
+    {
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::BlockWrite, true);
+        return populationChunk->setBlockID(x & 0xf, y, z & 0xf, blockId);
+    }
+#endif
+    if (populationFastPathActive)
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::BlockWrite, false);
+
+    Chunk* chunk = getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+    return chunk->setBlockID(x & 0xf, y, z & 0xf, blockId);
+}
+
+void World::beginPopulationFastPath(int_t chunkX, int_t chunkZ)
+{
+    endPopulationFastPath();
+    populationFastBaseX = chunkX;
+    populationFastBaseZ = chunkZ;
+
+    for (int_t dz = 0; dz < 2; ++dz)
+    {
+        for (int_t dx = 0; dx < 2; ++dx)
+        {
+            const int_t cx = chunkX + dx;
+            const int_t cz = chunkZ + dz;
+            if (!chunkExists(cx, cz))
+            {
+                endPopulationFastPath();
+                return;
+            }
+
+            Chunk *chunk = getChunkFromChunkCoords(cx, cz);
+            if (chunk == nullptr || chunk->isEmptyChunk())
+            {
+                endPopulationFastPath();
+                return;
+            }
+            populationFastChunks[dz * 2 + dx] = chunk;
+        }
+    }
+
+    populationRegionAccessor.bind(populationFastBaseX, populationFastBaseZ, populationFastChunks);
+    populationFastPathActive = true;
+}
+
+void World::beginChunkLocalDecoration(int_t chunkX, int_t chunkZ, byte_t *blocks, byte_t *metadata,
+                                      const std::vector<StructureBoundingBox> *structureBounds)
+{
+    chunkLocalDecoration.bind(chunkX, chunkZ, blocks, metadata, structureBounds);
+}
+
+void World::endChunkLocalDecoration()
+{
+    chunkLocalDecoration.reset();
+}
+
+void World::endPopulationFastPath()
+{
+#if PLATFORM_PS2 && MC_LOG_LEVEL > 2
+    const bool profileClose = populationFastPathActive;
+    const std::uint32_t lightingStart = profileClose ? platformProfileRenderPhaseBegin() : 0;
+#endif
+    populationFastPathActive = false;
+    populationRegionAccessor.reset();
+    flushPopulationLightingBatches();
+#if PLATFORM_PS2 && MC_LOG_LEVEL > 2
+    if (profileClose)
+        platformProfilePopulationFastPathStage(lightingStart, PlatformPopulationFastPathStage::LightingFlush, 1);
+    const std::uint32_t skylightStart = profileClose ? platformProfileRenderPhaseBegin() : 0;
+    int skylightRegens = 0;
+#endif
+    for (int_t index = 0; index < 4; ++index)
+    {
+        Chunk *chunk = populationFastChunks[index];
+        if (chunk != nullptr && chunk->skylightRegenPending)
+        {
+            const int_t dirtyColumns = chunk->flushPopulationSkylightColumns();
+#if PLATFORM_PS2 && MC_LOG_LEVEL > 2
+            if (dirtyColumns > 0)
+                ++skylightRegens;
+#else
+            (void)dirtyColumns;
+#endif
+        }
+        populationFastChunks[index] = nullptr;
+    }
+#if PLATFORM_PS2 && MC_LOG_LEVEL > 2
+    if (profileClose)
+        platformProfilePopulationFastPathStage(skylightStart, PlatformPopulationFastPathStage::SkylightRegen, skylightRegens);
+#endif
+}
+
+bool World::isPopulationFastPathChunk(const Chunk *chunk) const
+{
+    if (!populationFastPathActive || chunk == nullptr)
+        return false;
+    for (int_t index = 0; index < 4; ++index)
+    {
+        if (populationFastChunks[index] == chunk)
+            return true;
+    }
+    return false;
+}
+
+int_t World::getBlockIdForPopulation(int_t x, int_t y, int_t z)
+{
+    return getBlockId(x, y, z);
+}
+
+
+Chunk *World::getChunkForPopulation(int_t x, int_t y, int_t z)
+{
+    // No Chunk exists yet; WorldGenerator::setBlockAndMetadata then falls
+    // through to setBlockAndMetadataForPopulation, which writes the buffer.
+    if (chunkLocalDecoration.isActive())
+        return nullptr;
+#if PLATFORM_POPULATION_BLOCK_WRITER
+    Chunk *populationChunk = getPopulationFastChunk(x, y, z);
+    if (populationChunk != nullptr)
+    {
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::ChunkLookup, true);
+        return populationChunk;
+    }
+#endif
+    if (populationFastPathActive)
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::ChunkLookup, false);
+
+    if (!blockExists(x, y, z))
+        return nullptr;
+    return getChunkFromBlockCoords(x, z);
+}
+
+
+bool World::setBlockAndMetadataForPopulation(int_t x, int_t y, int_t z, int_t blockId, int_t metadata)
+{
+    if (chunkLocalDecoration.isActive())
+        return chunkLocalDecoration.setBlock(x, y, z, blockId, metadata);
+    platformProfilePopulationBlockWrite();
+#if PLATFORM_POPULATION_BLOCK_WRITER
+    Chunk *populationChunk = getPopulationFastChunk(x, y, z);
+    if (populationChunk != nullptr &&
+        (blockId == Block::leaves->blockID || blockId == Block::wood->blockID ||
+         blockId == Block::vine->blockID || blockId == Block::tallGrass->blockID))
+    {
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::BlockWrite, true);
+        return populationChunk->setVegetationBlockIDWithMetadataForPopulation(
+            x & 0xf, y, z & 0xf, blockId, metadata);
+    }
+#endif
+    return setBlockAndMetadata(x, y, z, blockId, metadata);
+}
+
+
+bool World::batchPopulationLightingUpdate(EnumSkyBlock *type, int_t minX, int_t minY, int_t minZ,
+                                          int_t maxX, int_t maxY, int_t maxZ)
+{
+#if PLATFORM_BATCH_POPULATION_LIGHTING
+    if (!populationFastPathActive || type == nullptr || minX > maxX || minY > maxY || minZ > maxZ)
+        return false;
+
+    const int_t typeIndex = type == EnumSkyBlock::Sky ? 0 : (type == EnumSkyBlock::Block ? 1 : -1);
+    if (typeIndex < 0)
+        return false;
+
+    if (maxY < WorldHeight::MIN_Y || minY >= WorldHeight::HEIGHT)
+        return false;
+    minY = std::max<int_t>(minY, WorldHeight::MIN_Y);
+    maxY = std::min<int_t>(maxY, WorldHeight::MAX_Y);
+
+    const int_t minChunkX = JavaArithmetic::intShr(minX, 4);
+    const int_t maxChunkX = JavaArithmetic::intShr(maxX, 4);
+    const int_t minChunkZ = JavaArithmetic::intShr(minZ, 4);
+    const int_t maxChunkZ = JavaArithmetic::intShr(maxZ, 4);
+    if (minChunkX < populationFastBaseX || maxChunkX > populationFastBaseX + 1 ||
+        minChunkZ < populationFastBaseZ || maxChunkZ > populationFastBaseZ + 1)
+        return false;
+
+    const int_t minSection = minY >> 4;
+    const int_t maxSection = maxY >> 4;
+    for (int_t chunkZ = minChunkZ; chunkZ <= maxChunkZ; ++chunkZ)
+    {
+        for (int_t chunkX = minChunkX; chunkX <= maxChunkX; ++chunkX)
+        {
+            const int_t dx = chunkX - populationFastBaseX;
+            const int_t dz = chunkZ - populationFastBaseZ;
+            const int_t chunkIndex = dz * 2 + dx;
+            const int_t chunkMinX = JavaArithmetic::intMul(chunkX, 16);
+            const int_t chunkMinZ = JavaArithmetic::intMul(chunkZ, 16);
+            const int_t clippedMinX = std::max<int_t>(minX, chunkMinX);
+            const int_t clippedMaxX = std::min<int_t>(maxX, chunkMinX + 15);
+            const int_t clippedMinZ = std::max<int_t>(minZ, chunkMinZ);
+            const int_t clippedMaxZ = std::min<int_t>(maxZ, chunkMinZ + 15);
+
+            for (int_t section = minSection; section <= maxSection; ++section)
+            {
+                const int_t sectionMinY = section << 4;
+                const int_t clippedMinY = std::max<int_t>(minY, sectionMinY);
+                const int_t clippedMaxY = std::min<int_t>(maxY, sectionMinY + 15);
+                const int_t batchIndex =
+                    (typeIndex * POPULATION_LIGHTING_CHUNK_COUNT + chunkIndex) *
+                    WorldHeight::SECTION_COUNT + section;
+                PopulationLightingBatch &batch = populationLightingBatches[batchIndex];
+                if (!batch.valid)
+                {
+                    batch.valid = true;
+                    ++populationLightingBatches[0].pending;
+                    batch.minX = clippedMinX;
+                    batch.minY = clippedMinY;
+                    batch.minZ = clippedMinZ;
+                    batch.maxX = clippedMaxX;
+                    batch.maxY = clippedMaxY;
+                    batch.maxZ = clippedMaxZ;
+                }
+                else
+                {
+                    batch.minX = std::min(batch.minX, clippedMinX);
+                    batch.minY = std::min(batch.minY, clippedMinY);
+                    batch.minZ = std::min(batch.minZ, clippedMinZ);
+                    batch.maxX = std::max(batch.maxX, clippedMaxX);
+                    batch.maxY = std::max(batch.maxY, clippedMaxY);
+                    batch.maxZ = std::max(batch.maxZ, clippedMaxZ);
+                }
+            }
+        }
+    }
+    return true;
+#else
+    (void)type;
+    (void)minX;
+    (void)minY;
+    (void)minZ;
+    (void)maxX;
+    (void)maxY;
+    (void)maxZ;
+    return false;
+#endif
+}
+
+void World::flushPopulationLightingBatches()
+{
+#if PLATFORM_BATCH_POPULATION_LIGHTING
+    constexpr int_t batchesPerType =
+        POPULATION_LIGHTING_CHUNK_COUNT * WorldHeight::SECTION_COUNT;
+    if (populationLightingBatches[0].pending == 0)
+        return;
+    for (int_t typeIndex = 0; typeIndex < POPULATION_LIGHTING_TYPE_COUNT; ++typeIndex)
+    {
+        EnumSkyBlock *type = typeIndex == 0 ? EnumSkyBlock::Sky : EnumSkyBlock::Block;
+        const int_t firstBatch = typeIndex * batchesPerType;
+        const int_t lastBatch = firstBatch + batchesPerType;
+        for (int_t batchIndex = firstBatch; batchIndex < lastBatch; ++batchIndex)
+        {
+            if (populationLightingBatches[0].pending == 0)
+                return;
+            PopulationLightingBatch &batch = populationLightingBatches[batchIndex];
+            if (!batch.valid)
+                continue;
+
+            const int_t minX = batch.minX;
+            const int_t minY = batch.minY;
+            const int_t minZ = batch.minZ;
+            const int_t maxX = batch.maxX;
+            const int_t maxY = batch.maxY;
+            const int_t maxZ = batch.maxZ;
+            batch.valid = false;
+            --populationLightingBatches[0].pending;
+
+            // Each batch is clipped to one 16x16x16 chunk section, keeping the
+            // flood-fill volume well below MetadataChunkBlock's 32768-cell cap.
+#if PLATFORM_DSI
+            // The batch's chunk is one of the four being populated: it exists
+            // and is not the empty chunk, so the two hash lookups
+            // (blockExists + getChunkFromBlockCoords) that scheduleLightingUpdate_do
+            // does per job -- ~13 data-cache misses each -- are skipped.
+            const Chunk *known = populationFastChunks[(batchIndex - firstBatch) / WorldHeight::SECTION_COUNT];
+            if (known != nullptr && !(worldProvider->hasNoSky && type == EnumSkyBlock::Sky))
+            {
+#if PLATFORM_CONSOLE_LOW && PLATFORM_FORCE_FULLBRIGHT_TERRAIN
+                continue;
+#endif
+                lightingUpdatesScheduled++;
+                if (lightingUpdatesScheduled != 50)
+                    queueLightingJob(type, minX, minY, minZ, maxX, maxY, maxZ, true);
+                --lightingUpdatesScheduled;
+                continue;
+            }
+#endif
+            scheduleLightingUpdate_do(type, minX, minY, minZ, maxX, maxY, maxZ, true);
+        }
+    }
+#else
+    for (PopulationLightingBatch &batch : populationLightingBatches)
+        batch.valid = false;
+#endif
+}
+
+int_t World::populationFootprintTopY() const
+{
+    if (!populationFastPathActive)
+        return WorldHeight::MAX_Y;
+    int_t top = -1;
+    for (const Chunk *chunk : populationFastChunks)
+    {
+        if (chunk == nullptr)
+            return WorldHeight::MAX_Y;
+        const int_t chunkTop = chunk->getTopFilledSegment() + 15;
+        if (chunkTop > top)
+            top = chunkTop;
+    }
+    return top > WorldHeight::MAX_Y ? WorldHeight::MAX_Y : top;
+}
+
+bool World::populationDirectReplace(int_t expectedId, int_t newId, bool &falling) const
+{
+    falling = false;
+    if (!populationFastPathActive || expectedId < 0 || expectedId >= Block::BLOCK_REGISTRY_SIZE ||
+        newId < 0 || newId >= Block::BLOCK_REGISTRY_SIZE || expectedId == newId)
+        return false;
+    // Valid only when neither the light field nor tile-entity ownership can
+    // change. All other cases retain vanilla setBlock semantics.
+    const bool lightEquivalent =
+        Block::lightOpacity[expectedId] == Block::lightOpacity[newId] &&
+        Block::lightValue[expectedId] == Block::lightValue[newId];
+    const bool simpleBlocks =
+        !Block::isBlockContainer[expectedId] && !Block::isBlockContainer[newId];
+    const bool callbackFreeReplacement =
+        (expectedId == Block::stone->blockID &&
+         (newId == Block::dirt->blockID || newId == Block::oreCoal->blockID ||
+          newId == Block::oreIron->blockID || newId == Block::oreGold->blockID ||
+          newId == Block::oreRedstone->blockID || newId == Block::oreDiamond->blockID ||
+          newId == Block::oreLapis->blockID)) ||
+        (expectedId == Block::sand->blockID && newId == Block::blockClay->blockID) ||
+        (expectedId == Block::dirt->blockID && newId == Block::blockClay->blockID);
+    const bool fallingBlockReplacement =
+        (expectedId == Block::stone->blockID && newId == Block::gravel->blockID) ||
+        ((expectedId == Block::dirt->blockID || expectedId == Block::grass->blockID) &&
+         (newId == Block::sand->blockID || newId == Block::gravel->blockID));
+    falling = fallingBlockReplacement;
+    return lightEquivalent && simpleBlocks && (callbackFreeReplacement || fallingBlockReplacement);
+}
+
+bool World::replaceBlockForPopulation(int_t x, int_t y, int_t z,
+	                                  int_t expectedId, int_t newId)
+{
+    if (y < 0 || y >= WorldHeight::HEIGHT || expectedId < 0 || expectedId >= Block::BLOCK_REGISTRY_SIZE ||
+        newId < 0 || newId >= Block::BLOCK_REGISTRY_SIZE || expectedId == newId)
+        return false;
+
+    if (chunkLocalDecoration.isActive())
+    {
+        if (chunkLocalDecoration.getBlockId(x, y, z) != expectedId)
+            return false;
+        return chunkLocalDecoration.setBlock(x, y, z, newId, 0);
+    }
+
+    bool falling = false;
+    if (populationDirectReplace(expectedId, newId, falling))
+    {
+        if (Chunk *chunk = populationFastChunkAt(x, z))
+        {
+            const bool changed = chunk->replaceBlockIDForPopulation(x & 0xf, y, z & 0xf, expectedId, newId);
+            if (changed && falling && Block::blocksList[newId] != nullptr)
+                Block::blocksList[newId]->onBlockAdded(this, x, y, z);
+            return changed;
+        }
+    }
+
+    if (getBlockId(x, y, z) != expectedId)
+        return false;
+    return setBlock(x, y, z, newId);
+}
+
+Material* World::getBlockMaterial(int x, int y, int z)
+{
+    int blockId = getBlockId(x, y, z);
+    if (blockId == 0)
+    {
+        return Material::air;
+    }
+    
+    return Block::blocksList[blockId]->blockMaterial;
+}
+
+int World::getBlockMetadata(int x, int y, int z)
+{
+#if PLATFORM_DSI
+    if (static_cast<unsigned>(y) < static_cast<unsigned>(WorldHeight::HEIGHT) && !chunkLocalDecoration.isActive())
+    {
+        if (Chunk *chunk = dsiCachedChunk(this, chunkProvider, dsiDirectProvider, dsiDirectProviderOf, x >> 4, z >> 4))
+        {
+            const ExtendedBlockStorage *section = chunk->sectionAt(y >> 4);
+            return section != nullptr ? section->getExtBlockMetadata(x & 0xf, y & 0xf, z & 0xf) : 0;
+        }
+    }
+#endif
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000)
+    {
+        return 0;
+    }
+    
+    if (y < 0)
+    {
+        return 0;
+    }
+    
+    if (y >= WorldHeight::HEIGHT)
+    {
+        return 0;
+    }
+
+    if (chunkLocalDecoration.isActive())
+        return chunkLocalDecoration.getBlockMetadata(x, y, z);
+
+    Chunk* chunk = getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+    x &= 0xf;
+    z &= 0xf;
+    return chunk->getBlockMetadata(x, y, z);
+}
+
+void World::noteBlockEdit(int_t x, int_t y, int_t z)
+{
+    if (chunkLocalDecoration.isActive() || y < 0 || y >= 128)
+        return;
+    Chunk *chunk = getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+    if (chunk != nullptr && !chunk->isEmptyChunk())
+        chunk->markEdited(x & 15, y, z & 15);
+}
+
+#if PLATFORM_DSI
+namespace
+{
+// The part of a block's metadata its look depends on (renderer, texture,
+// bounds): farmland is wet (any moisture) or dry, a sapling shows its type
+// (the 8 bit is its growth stage). Everything else: all of it.
+inline int dsiVisibleMetadata(int blockId, int metadata)
+{
+    if (blockId == 60) // farmland
+        return metadata > 0 ? 1 : 0;
+    if (blockId == 6) // sapling
+        return metadata & 3;
+    return metadata;
+}
+}
+#endif
+
+void World::setBlockMetadataWithNotify(int x, int y, int z, int metadata)
+{
+#if PLATFORM_DSI
+    // A change nothing shows (farmland with water near re-set to 7 on every
+    // random tick, drying 7..1, a sapling's growth bit) re-meshed its whole
+    // section (10-18 ms on the DSi; half the mesh time in log 0025277d went
+    // to rebuilds marked by world ticks). The block updates go out as before.
+    const int dsiOldMeta = chunkLocalDecoration.isActive() ? -1 : getBlockMetadata(x, y, z);
+#endif
+    if (setBlockMetadata(x, y, z, metadata))
+    {
+        noteBlockEdit(x, y, z);
+        int blockId = getBlockId(x, y, z);
+#if PLATFORM_DSI
+        if (dsiOldMeta >= 0 && blockId >= 0 && blockId < Block::BLOCK_REGISTRY_SIZE &&
+            Block::requiresSelfNotify[blockId] &&
+            dsiVisibleMetadata(blockId, dsiOldMeta) == dsiVisibleMetadata(blockId, metadata & 15))
+        {
+            notifyBlocksOfNeighborChange(x, y, z, blockId);
+            return;
+        }
+#endif
+        if (blockId >= 0 && blockId < Block::BLOCK_REGISTRY_SIZE &&
+            Block::requiresSelfNotify[blockId])
+        {
+#if PLATFORM_DSI
+            // Same opaque cube, other metadata: only its own section can change.
+            dsiMarkOwnSectionOnly = dsiOpaqueSwap(x, y, z, blockId);
+            // A water level: only translucent passes can change.
+            dsiMarkFluidOnly = blockId == 8 || blockId == 9;
+#endif
+            notifyBlockChange(x, y, z, blockId);
+#if PLATFORM_DSI
+            dsiMarkOwnSectionOnly = false;
+            dsiMarkFluidOnly = false;
+#endif
+        }
+        else
+        {
+            notifyBlocksOfNeighborChange(x, y, z, blockId);
+        }
+    }
+}
+
+bool World::setBlockMetadata(int x, int y, int z, int metadata)
+{
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000)
+    {
+        return false;
+    }
+    
+    if (y < 0)
+    {
+        return false;
+    }
+    
+    if (y >= WorldHeight::HEIGHT)
+    {
+        return false;
+    }
+
+    if (chunkLocalDecoration.isActive())
+    {
+        return chunkLocalDecoration.setBlock(x, y, z,
+            chunkLocalDecoration.getBlockId(x, y, z), metadata);
+    }
+
+    Chunk* chunk = getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+    x &= 0xf;
+    z &= 0xf;
+    chunk->setBlockMetadata(x, y, z, metadata);
+    return true;
+}
+
+#if PLATFORM_DSI
+// Whether the block at (x, y, z) and blockId are both opaque cubes, and no
+// texture option makes a neighbour's look depend on which one it is.
+bool World::dsiFluidSwap(int x, int y, int z, int newId)
+{
+    if (chunkLocalDecoration.isActive() || !(newId == 0 || newId == 8 || newId == 9))
+        return false;
+    const int oldId = getBlockId(x, y, z);
+    return (oldId == 0 || oldId == 8 || oldId == 9) && (oldId != 0 || newId != 0);
+}
+
+bool World::dsiOpaqueSwap(int x, int y, int z, int newId)
+{
+    if (chunkLocalDecoration.isActive() || newId <= 0 || newId >= Block::BLOCK_REGISTRY_SIZE ||
+        !Block::opaqueCubeLookup[newId] || Config::isConnectedTextures() || Config::isBetterGrass())
+        return false;
+    const int oldId = getBlockId(x, y, z);
+    return oldId > 0 && oldId < Block::BLOCK_REGISTRY_SIZE && Block::opaqueCubeLookup[oldId];
+}
+#endif
+
+bool World::setBlockWithNotify(int x, int y, int z, int blockId)
+{
+#if PLATFORM_DSI
+    const bool ownSection = dsiOpaqueSwap(x, y, z, blockId);
+    const bool fluidOnly = dsiFluidSwap(x, y, z, blockId);
+#endif
+    if (setBlock(x, y, z, blockId))
+    {
+        noteBlockEdit(x, y, z);
+        if (!chunkLocalDecoration.isActive())
+        {
+#if PLATFORM_DSI
+            dsiMarkOwnSectionOnly = ownSection;
+            dsiMarkFluidOnly = fluidOnly;
+#endif
+            notifyBlockChange(x, y, z, blockId);
+#if PLATFORM_DSI
+            dsiMarkOwnSectionOnly = false;
+            dsiMarkFluidOnly = false;
+#endif
+        }
+        return true;
+    }
+    
+    return false;
+}
+
+bool World::setBlockAndMetadataWithNotify(int x, int y, int z, int blockId, int metadata)
+{
+#if PLATFORM_DSI
+    const bool ownSection = dsiOpaqueSwap(x, y, z, blockId);
+    const bool fluidOnly = dsiFluidSwap(x, y, z, blockId);
+#endif
+    if (setBlockAndMetadata(x, y, z, blockId, metadata))
+    {
+        noteBlockEdit(x, y, z);
+        if (!chunkLocalDecoration.isActive())
+        {
+#if PLATFORM_DSI
+            dsiMarkOwnSectionOnly = ownSection;
+            dsiMarkFluidOnly = fluidOnly;
+#endif
+            notifyBlockChange(x, y, z, blockId);
+#if PLATFORM_DSI
+            dsiMarkOwnSectionOnly = false;
+            dsiMarkFluidOnly = false;
+#endif
+        }
+        return true;
+    }
+    
+    return false;
+}
+
+void World::markBlockNeedsUpdate(int x, int y, int z)
+{
+#if PLATFORM_DSI
+    // Inside a populate step, a block of a footprint chunk is marked again
+    // when the step ends: every section whose revision changed, with the same
+    // one-block margin (ChunkProvider::populateDeferredBatch()). Marking each
+    // block as well cost the 27-renderer walk per block for nothing.
+    if (populationFastPathActive && populationFastChunkAt(x, z) != nullptr &&
+        !isMarkingFromLighting() && !isMarkingFromPlayerEdit())
+        return;
+#endif
+    for (size_t i = 0; i < worldAccesses.size(); i++)
+    {
+        worldAccesses[i]->markBlockAndNeighborsNeedsUpdate(x, y, z);
+    }
+}
+
+void World::notifyBlockChange(int x, int y, int z, int blockId)
+{
+    // A buffer under chunk-local decoration has no renderer and no live
+    // neighbours to react; the chunk gets one light/mesh pass when published.
+    if (chunkLocalDecoration.isActive())
+        return;
+#if PLATFORM_DSI
+    const std::uint8_t savedReason = dsiMarkReason;
+    if (dsiMarkFluidOnly && dsiMarkReason == 0)
+        dsiMarkReason = DsiMarkFluid;
+#endif
+    markBlockNeedsUpdate(x, y, z);
+#if PLATFORM_DSI
+    dsiMarkReason = savedReason;
+    // Only this block's own mark: what its neighbours do in response is
+    // marked by their own changes, in full.
+    dsiMarkOwnSectionOnly = false;
+    dsiMarkFluidOnly = false;
+#endif
+    notifyBlocksOfNeighborChange(x, y, z, blockId);
+}
+
+void World::markBlocksDirtyVertical(int x, int z, int y1, int y2)
+{
+    if (y1 > y2)
+    {
+        int temp = y1;
+        y1 = y2;
+        y2 = temp;
+    }
+    
+    markBlocksDirty(x, y1, z, x, y2, z);
+}
+
+void World::markBlockAsNeedsUpdate(int x, int y, int z)
+{
+    for (size_t i = 0; i < worldAccesses.size(); i++)
+    {
+        worldAccesses[i]->markBlockRangeNeedsUpdate(x, y, z, x, y, z);
+    }
+}
+
+void World::markBlocksDirty(int minX, int minY, int minZ, int maxX, int maxY, int maxZ)
+{
+    for (size_t i = 0; i < worldAccesses.size(); i++)
+    {
+        worldAccesses[i]->markBlockRangeNeedsUpdate(minX, minY, minZ, maxX, maxY, maxZ);
+    }
+}
+
+void World::notifyChunkPublishedForRender(int_t chunkX, int_t chunkZ)
+{
+    for (size_t i = 0; i < worldAccesses.size(); ++i)
+        worldAccesses[i]->onChunkPublished(chunkX, chunkZ);
+}
+
+void World::notifyBlocksOfNeighborChange(int x, int y, int z, int blockId)
+{
+    if (chunkLocalDecoration.isActive())
+        return;
+    notifyBlockOfNeighborChange(x - 1, y, z, blockId);
+    notifyBlockOfNeighborChange(x + 1, y, z, blockId);
+    notifyBlockOfNeighborChange(x, y - 1, z, blockId);
+    notifyBlockOfNeighborChange(x, y + 1, z, blockId);
+    notifyBlockOfNeighborChange(x, y, z - 1, blockId);
+    notifyBlockOfNeighborChange(x, y, z + 1, blockId);
+}
+
+void World::notifyBlockOfNeighborChange(int x, int y, int z, int blockId)
+{
+    if (editingBlocks || multiplayerWorld)
+    {
+        return;
+    }
+    
+    Block* block = Block::blocksList[getBlockId(x, y, z)];
+    if (block != nullptr)
+    {
+        block->onNeighborBlockChange(this, x, y, z, blockId);
+    }
+}
+
+bool World::canBlockSeeTheSky(int x, int y, int z)
+{
+    if (chunkLocalDecoration.isActive())
+        return y >= chunkLocalDecoration.getHeightValue(x, z);
+#if PLATFORM_POPULATION_BLOCK_WRITER
+    Chunk *populationChunk = getPopulationFastChunk(x, y, z);
+    if (populationChunk != nullptr)
+    {
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::ChunkLookup, true);
+        return populationChunk->canBlockSeeTheSky(x & 0xf, y, z & 0xf);
+    }
+#endif
+    if (populationFastPathActive)
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::ChunkLookup, false);
+    return getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4))->canBlockSeeTheSky(x & 0xf, y, z & 0xf);
+}
+
+int World::getFullBlockLightValue(int x, int y, int z)
+{
+    // Unlit buffer: skylight is full above the column's height map and dark
+    // below, which is what the finished chunk's initial skylight will say.
+    if (chunkLocalDecoration.isActive())
+        return y >= chunkLocalDecoration.getHeightValue(x, z) ? 15 : 0;
+
+    if (y < 0)
+    {
+        return 0;
+    }
+    
+    if (y >= WorldHeight::HEIGHT)
+    {
+        y = WorldHeight::MAX_Y;
+    }
+
+#if PLATFORM_POPULATION_BLOCK_WRITER
+    Chunk *populationChunk = getPopulationFastChunk(x, y, z);
+    if (populationChunk != nullptr)
+    {
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::ChunkLookup, true);
+        return populationChunk->getBlockLightValue(x & 0xf, y, z & 0xf, 0);
+    }
+#endif
+    if (populationFastPathActive)
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::ChunkLookup, false);
+
+    return getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4))->getBlockLightValue(x & 0xf, y, z & 0xf, 0);
+}
+
+int World::getBlockLightValue(int x, int y, int z)
+{
+    return getBlockLightValue_do(x, y, z, true);
+}
+
+int World::getBlockLightValue_do(int x, int y, int z, bool flag)
+{
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000)
+    {
+        return 15;
+    }
+
+    if (chunkLocalDecoration.isActive())
+        return y >= chunkLocalDecoration.getHeightValue(x, z) ? 15 : 0;
+    
+    if (flag)
+    {
+        int blockId = getBlockId(x, y, z);
+        if (blockId == Block::stairSingle->blockID || 
+            blockId == Block::tilledField->blockID ||
+            blockId == Block::stairCompactCobblestone->blockID ||
+            blockId == Block::stairCompactPlanks->blockID)
+        {
+            int lightValue = getBlockLightValue_do(x, y + 1, z, false);
+            lightValue = std::max(lightValue, getBlockLightValue_do(x + 1, y, z, false));
+            lightValue = std::max(lightValue, getBlockLightValue_do(x - 1, y, z, false));
+            lightValue = std::max(lightValue, getBlockLightValue_do(x, y, z + 1, false));
+            lightValue = std::max(lightValue, getBlockLightValue_do(x, y, z - 1, false));
+            return lightValue;
+        }
+    }
+    
+    if (y < 0)
+    {
+        return 0;
+    }
+    
+    if (y >= WorldHeight::HEIGHT)
+    {
+        y = WorldHeight::MAX_Y;
+    }
+    
+    Chunk* chunk = nullptr;
+#if PLATFORM_POPULATION_BLOCK_WRITER
+    chunk = getPopulationFastChunk(x, y, z);
+    if (chunk != nullptr)
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::ChunkLookup, true);
+#endif
+    if (chunk == nullptr)
+    {
+        if (populationFastPathActive)
+            platformProfilePopulationAccess(PlatformPopulationAccessKind::ChunkLookup, false);
+        chunk = getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+    }
+    x &= 0xf;
+    z &= 0xf;
+    return chunk->getBlockLightValue(x, y, z, skylightSubtracted);
+}
+
+bool World::canExistingBlockSeeTheSky(int x, int y, int z)
+{
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000)
+    {
+        return false;
+    }
+    
+    if (y < 0)
+    {
+        return false;
+    }
+    
+    if (y >= WorldHeight::HEIGHT)
+    {
+        return true;
+    }
+    
+    if (!chunkExists(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4)))
+    {
+        return false;
+    }
+    
+    Chunk* chunk = getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+    x &= 0xf;
+    z &= 0xf;
+    return chunk->canBlockSeeTheSky(x, y, z);
+}
+
+int World::getHeightValue(int x, int z)
+{
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000)
+    {
+        return 0;
+    }
+
+    if (chunkLocalDecoration.isActive())
+        return chunkLocalDecoration.getHeightValue(x, z);
+
+#if PLATFORM_POPULATION_BLOCK_WRITER
+    Chunk *populationChunk = getPopulationFastChunk(x, WorldHeight::MIN_Y, z);
+    if (populationChunk != nullptr)
+    {
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::ChunkLookup, true);
+        return populationChunk->getHeightValue(x & 0xf, z & 0xf);
+    }
+#endif
+    if (populationFastPathActive)
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::ChunkLookup, false);
+    
+    if (!chunkExists(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4)))
+    {
+        return 0;
+    }
+    
+    Chunk* chunk = getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+    return chunk->getHeightValue(x & 0xf, z & 0xf);
+}
+
+int_t World::getPrecipitationHeight(int_t x, int_t z)
+{
+    Chunk *chunk = getChunkFromBlockCoords(x, z);
+    return chunk != nullptr ? chunk->getPrecipitationHeight(x & 15, z & 15) : 0;
+}
+
+int_t World::getTopSolidOrLiquidBlock(int_t x, int_t z)
+{
+    if (chunkLocalDecoration.isActive())
+        return chunkLocalDecoration.getTopSolidOrLiquidBlock(x, z);
+
+    Chunk *chunk = nullptr;
+#if PLATFORM_POPULATION_BLOCK_WRITER
+    chunk = getPopulationFastChunk(x, WorldHeight::MIN_Y, z);
+    if (chunk != nullptr)
+        platformProfilePopulationAccess(PlatformPopulationAccessKind::ChunkLookup, true);
+#endif
+    if (chunk == nullptr)
+    {
+        if (populationFastPathActive)
+            platformProfilePopulationAccess(PlatformPopulationAccessKind::ChunkLookup, false);
+        chunk = getChunkFromBlockCoords(x, z);
+    }
+    if (chunk == nullptr)
+        return -1;
+
+    int_t y = chunk->getTopFilledSegment() + WorldHeight::SECTION_HEIGHT;
+    const int_t localX = x & 15;
+    const int_t localZ = z & 15;
+
+    if (y >= WorldHeight::HEIGHT)
+        y = WorldHeight::MAX_Y;
+
+    for (; y > 0; --y)
+    {
+        const int_t blockId = chunk->getBlockID(localX, y, localZ);
+        if (blockId <= 0 || blockId >= Block::BLOCK_REGISTRY_SIZE)
+            continue;
+
+        Block *block = Block::blocksList[blockId];
+        if (block != nullptr && block->blockMaterial->getIsSolid() && block->blockMaterial != Material::leaves)
+            return y + 1;
+    }
+
+    return -1;
+}
+
+BiomeGenBase *World::getBiomeGenForCoords(int_t x, int_t z)
+{
+    WorldChunkManager *manager = getWorldChunkManager();
+    if (blockExists(x, 0, z))
+    {
+        Chunk *chunk = getChunkFromBlockCoords(x, z);
+        if (chunk != nullptr)
+            return chunk->func_48490_a(x & 15, z & 15, manager);
+    }
+
+    return manager != nullptr ? manager->getBiomeGenAt(x, z) : BiomeGenBase::plains;
+}
+
+bool World::isBlockHydratedDirectly(int_t x, int_t y, int_t z)
+{
+    return isBlockHydrated(x, y, z, false);
+}
+
+bool World::isBlockHydratedIndirectly(int_t x, int_t y, int_t z)
+{
+    return isBlockHydrated(x, y, z, true);
+}
+
+bool World::isBlockHydrated(int_t x, int_t y, int_t z, bool requireEdge)
+{
+    BiomeGenBase *biome = getBiomeGenForCoords(x, z);
+    if (biome == nullptr || biome->getFloatTemperature() > 0.15f)
+        return false;
+
+    if (y < WorldHeight::MIN_Y || y >= WorldHeight::HEIGHT ||
+        getSavedLightValue(EnumSkyBlock::Block, x, y, z) >= 10)
+        return false;
+
+    const int_t blockId = getBlockId(x, y, z);
+    if ((blockId != Block::waterStill->blockID && blockId != Block::waterMoving->blockID) ||
+        getBlockMetadata(x, y, z) != 0)
+        return false;
+
+    if (!requireEdge)
+        return true;
+
+    bool surroundedByWater = true;
+    if (getBlockMaterial(x - 1, y, z) != Material::water) surroundedByWater = false;
+    if (getBlockMaterial(x + 1, y, z) != Material::water) surroundedByWater = false;
+    if (getBlockMaterial(x, y, z - 1) != Material::water) surroundedByWater = false;
+    if (getBlockMaterial(x, y, z + 1) != Material::water) surroundedByWater = false;
+    return !surroundedByWater;
+}
+
+bool World::canSnowAt(int_t x, int_t y, int_t z)
+{
+    BiomeGenBase *biome = getBiomeGenForCoords(x, z);
+    if (biome == nullptr || biome->getFloatTemperature() > 0.15f)
+        return false;
+
+    if (y < WorldHeight::MIN_Y || y >= WorldHeight::HEIGHT ||
+        getSavedLightValue(EnumSkyBlock::Block, x, y, z) >= 10)
+        return false;
+
+    const int_t blockBelow = getBlockId(x, y - 1, z);
+    const int_t blockHere = getBlockId(x, y, z);
+    return blockHere == 0 &&
+           Block::snow->canPlaceBlockAt(this, x, y, z) &&
+           blockBelow != 0 && blockBelow != Block::ice->blockID &&
+           blockBelow < Block::BLOCK_REGISTRY_SIZE && Block::blocksList[blockBelow] != nullptr &&
+           Block::blocksList[blockBelow]->blockMaterial->getIsSolid();
+}
+
+void World::neighborLightPropagationChanged(EnumSkyBlock* enumSkyBlock, int x, int y, int z, int lightValue)
+{
+    if (worldProvider->hasNoSky && enumSkyBlock == EnumSkyBlock::Sky)
+    {
+        return;
+    }
+    
+    if (!blockExists(x, y, z))
+    {
+        return;
+    }
+    
+    if (enumSkyBlock == EnumSkyBlock::Sky)
+    {
+        if (canExistingBlockSeeTheSky(x, y, z))
+        {
+            lightValue = 15;
+        }
+    }
+    else if (enumSkyBlock == EnumSkyBlock::Block)
+    {
+        int blockId = getBlockId(x, y, z);
+        if (Block::lightValue[blockId] > lightValue)
+        {
+            lightValue = Block::lightValue[blockId];
+        }
+    }
+    
+    if (getSavedLightValue(enumSkyBlock, x, y, z) != lightValue)
+    {
+        scheduleLightingUpdate(enumSkyBlock, x, y, z, x, y, z);
+    }
+}
+
+int_t World::getSkyBlockTypeBrightness(EnumSkyBlock *enumSkyBlock, int_t x, int_t y, int_t z)
+{
+    if (enumSkyBlock == nullptr)
+        return 0;
+    if (worldProvider != nullptr && worldProvider->hasNoSky && enumSkyBlock == EnumSkyBlock::Sky)
+        return 0;
+
+    if (y < 0)
+        y = 0;
+    if (y >= WorldHeight::HEIGHT)
+        return enumSkyBlock->defaultLightValue;
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000)
+        return enumSkyBlock->defaultLightValue;
+
+    const int_t chunkX = JavaArithmetic::intShr(x, 4);
+    const int_t chunkZ = JavaArithmetic::intShr(z, 4);
+    if (!chunkExists(chunkX, chunkZ))
+        return enumSkyBlock->defaultLightValue;
+
+    const int_t blockId = getBlockId(x, y, z);
+    if (blockId >= 0 && blockId < Block::BLOCK_REGISTRY_SIZE && Block::useNeighborBrightness[blockId])
+    {
+        int_t brightness = getSavedLightValue(enumSkyBlock, x, y + 1, z);
+        brightness = std::max(brightness, getSavedLightValue(enumSkyBlock, x + 1, y, z));
+        brightness = std::max(brightness, getSavedLightValue(enumSkyBlock, x - 1, y, z));
+        brightness = std::max(brightness, getSavedLightValue(enumSkyBlock, x, y, z + 1));
+        brightness = std::max(brightness, getSavedLightValue(enumSkyBlock, x, y, z - 1));
+        return brightness;
+    }
+
+    Chunk *chunk = getChunkFromChunkCoords(chunkX, chunkZ);
+    return chunk != nullptr
+        ? chunk->getSavedLightValue(enumSkyBlock, x & 0xf, y, z & 0xf)
+        : enumSkyBlock->defaultLightValue;
+}
+
+int World::getSavedLightValue(EnumSkyBlock* enumSkyBlock, int x, int y, int z)
+{
+    if (enumSkyBlock == nullptr)
+        return 0;
+    if (y < 0)
+        y = 0;
+    if (y >= WorldHeight::HEIGHT)
+        y = WorldHeight::MAX_Y;
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000)
+        return enumSkyBlock->defaultLightValue;
+
+    const int_t chunkX = JavaArithmetic::intShr(x, 4);
+    const int_t chunkZ = JavaArithmetic::intShr(z, 4);
+    if (!chunkExists(chunkX, chunkZ))
+        return enumSkyBlock->defaultLightValue;
+
+    Chunk* chunk = getChunkFromChunkCoords(chunkX, chunkZ);
+    return chunk != nullptr
+        ? chunk->getSavedLightValue(enumSkyBlock, x & 0xf, y, z & 0xf)
+        : enumSkyBlock->defaultLightValue;
+}
+
+int_t World::getLightBrightnessForSkyBlocks(int_t x, int_t y, int_t z, int_t minimumBlockLight)
+{
+    int_t skyLight = getSkyBlockTypeBrightness(EnumSkyBlock::Sky, x, y, z);
+    int_t blockLight = getSkyBlockTypeBrightness(EnumSkyBlock::Block, x, y, z);
+    if (blockLight < minimumBlockLight)
+        blockLight = minimumBlockLight;
+    return (skyLight << 20) | (blockLight << 4);
+}
+
+void World::setLightValue(EnumSkyBlock* enumSkyBlock, int x, int y, int z, int lightValue)
+{
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000)
+    {
+        return;
+    }
+    
+    if (y < 0)
+    {
+        return;
+    }
+    
+    if (y >= WorldHeight::HEIGHT)
+    {
+        return;
+    }
+    
+    if (!chunkExists(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4)))
+    {
+        return;
+    }
+    
+    Chunk* chunk = getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+#if PLATFORM_DSI
+    // The light it already has (a section that exists, a kind this world
+    // stores): nothing to write and nothing for a renderer to redo.
+    if (enumSkyBlock != nullptr && chunk->getBlockStorage(y >> 4) != nullptr &&
+        (enumSkyBlock == EnumSkyBlock::Block || worldProvider == nullptr || !worldProvider->hasNoSky) &&
+        chunk->getSavedLightValue(enumSkyBlock, x & 0xf, y, z & 0xf) == lightValue)
+    {
+        ++g_dsiLightMarksSkipped;
+        return;
+    }
+    ++g_dsiLightMarks;
+#endif
+    chunk->setLightValue(enumSkyBlock, x & 0xf, y, z & 0xf, lightValue);
+    
+    for (size_t i = 0; i < worldAccesses.size(); i++)
+    {
+        worldAccesses[i]->markBlockAndNeighborsNeedsUpdate(x, y, z);
+    }
+}
+
+void World::func_48464_p(int_t x, int_t y, int_t z)
+{
+    if (lightingDirtyRegions.isActive())
+    {
+        lightingDirtyRegions.add(this, x, y, z);
+        return;
+    }
+    markingFromLighting = true;
+    for (IWorldAccess *access : worldAccesses)
+        if (access != nullptr)
+            access->markBlockAndNeighborsNeedsUpdate(x, y, z);
+    markingFromLighting = false;
+}
+
+float World::getBrightness(int x, int y, int z, int minLight)
+{
+#if PLATFORM_FORCE_FULLBRIGHT_TERRAIN
+    // Match ChunkCache::getBrightness() and World::getLightBrightness(): while PS2
+    // skylight propagation is incomplete, every brightness accessor must report
+    // full light or geometry colored through this path (block-edit re-renders via
+    // the world-backed RenderBlocks, particles, entity shadows) comes out black.
+    (void)x; (void)y; (void)z; (void)minLight;
+    return 1.0f;
+#endif
+    int lightValue = getBlockLightValue(x, y, z);
+    if (lightValue < minLight)
+    {
+        lightValue = minLight;
+    }
+
+    return worldProvider->lightBrightnessTable[lightValue];
+}
+
+float World::getLightBrightness(int x, int y, int z)
+{
+#if PLATFORM_FORCE_FULLBRIGHT_TERRAIN
+    (void)x; (void)y; (void)z;
+    return 1.0f;
+#endif
+    return worldProvider->lightBrightnessTable[getBlockLightValue(x, y, z)];
+}
+
+bool World::isDaytime()
+{
+    return skylightSubtracted < 4;
+}
+
+MovingObjectPosition* World::rayTraceBlocks(Vec3D* vec1, Vec3D* vec2)
+{
+    return rayTraceBlocks(vec1, vec2, false, false);
+}
+
+MovingObjectPosition* World::rayTraceBlocks_do(Vec3D* vec1, Vec3D* vec2, bool flag)
+{
+    return rayTraceBlocks(vec1, vec2, flag, false);
+}
+
+#if PLATFORM_FLOAT_VECTOR_MATH
+namespace
+{
+// Single-precision form of the block ray march in World::rayTraceBlocks below.
+// Step order, the plane selection and the byte0 face codes follow the double
+// version line for line; two things differ.
+//
+// The walk is carried relative to the integer block the ray starts in, so single
+// precision buys resolution along the ray instead of resolution against the
+// world origin -- the latter is what makes plain float unusable for Minecraft
+// coordinates. The ray is bounded on both ends: the block picker asks for about
+// five blocks and the loop itself stops after 200 steps, so the largest offset
+// this frame has to represent is small and its ulp stays far below the block
+// grid. Plane targets are whole blocks, so they are computed as integers and
+// converted once, which keeps every axis crossing exact.
+//
+// The per-iteration std::isnan probes are also gone. Each is an __unorddf2 call
+// on the EE, and the R5900 FPU cannot hand one back: it has no NaN encoding and
+// flushes instead. The only way d3/d4/d5 could have been NaN is a 0/0 division,
+// which needs flag2 set while d6 is zero -- impossible, because both endpoints
+// having the same coordinate makes them floor to the same block and clears the
+// flag. The caller still range-checks vec1 and vec2 before the march starts.
+//
+// vec1 is advanced in place in absolute world coordinates at the end of every
+// step, because Block::collisionRayTrace reads it in world space.
+MovingObjectPosition *rayMarchBlocksFloat(World *world, Vec3D *vec1, Vec3D *vec2,
+                                          int_t startX, int_t startY, int_t startZ,
+                                          int_t endX, int_t endY, int_t endZ,
+                                          bool stopOnLiquid, bool ignoreNonCollidable)
+{
+    const int_t baseX = startX;
+    const int_t baseY = startY;
+    const int_t baseZ = startZ;
+
+    float posX = (float)(vec1->xCoord - (double)baseX);
+    float posY = (float)(vec1->yCoord - (double)baseY);
+    float posZ = (float)(vec1->zCoord - (double)baseZ);
+    const float endPosX = (float)(vec2->xCoord - (double)baseX);
+    const float endPosY = (float)(vec2->yCoord - (double)baseY);
+    const float endPosZ = (float)(vec2->zCoord - (double)baseZ);
+
+    for (int_t l1 = 200; l1-- >= 0;)
+    {
+        if (startX == endX && startY == endY && startZ == endZ)
+        {
+            return nullptr;
+        }
+
+        bool flag2 = true;
+        bool flag3 = true;
+        bool flag4 = true;
+        float d = 999.0f;
+        float d1 = 999.0f;
+        float d2 = 999.0f;
+
+        if (endX > startX)
+        {
+            d = (float)(startX + 1 - baseX);
+        }
+        else if (endX < startX)
+        {
+            d = (float)(startX - baseX);
+        }
+        else
+        {
+            flag2 = false;
+        }
+
+        if (endY > startY)
+        {
+            d1 = (float)(startY + 1 - baseY);
+        }
+        else if (endY < startY)
+        {
+            d1 = (float)(startY - baseY);
+        }
+        else
+        {
+            flag3 = false;
+        }
+
+        if (endZ > startZ)
+        {
+            d2 = (float)(startZ + 1 - baseZ);
+        }
+        else if (endZ < startZ)
+        {
+            d2 = (float)(startZ - baseZ);
+        }
+        else
+        {
+            flag4 = false;
+        }
+
+        float d3 = 999.0f;
+        float d4 = 999.0f;
+        float d5 = 999.0f;
+        const float d6 = endPosX - posX;
+        const float d7 = endPosY - posY;
+        const float d8 = endPosZ - posZ;
+
+        if (flag2)
+        {
+            d3 = (d - posX) / d6;
+        }
+
+        if (flag3)
+        {
+            d4 = (d1 - posY) / d7;
+        }
+
+        if (flag4)
+        {
+            d5 = (d2 - posZ) / d8;
+        }
+
+        unsigned char byte0 = 0;
+
+        if (d3 < d4 && d3 < d5)
+        {
+            if (endX > startX)
+            {
+                byte0 = 4;
+            }
+            else
+            {
+                byte0 = 5;
+            }
+
+            posX = d;
+            posY += d7 * d3;
+            posZ += d8 * d3;
+        }
+        else if (d4 < d5)
+        {
+            if (endY > startY)
+            {
+                byte0 = 0;
+            }
+            else
+            {
+                byte0 = 1;
+            }
+
+            posX += d6 * d4;
+            posY = d1;
+            posZ += d8 * d4;
+        }
+        else
+        {
+            if (endZ > startZ)
+            {
+                byte0 = 2;
+            }
+            else
+            {
+                byte0 = 3;
+            }
+
+            posX += d6 * d5;
+            posY += d7 * d5;
+            posZ = d2;
+        }
+
+        vec1->xCoord = (double)baseX + (double)posX;
+        vec1->yCoord = (double)baseY + (double)posY;
+        vec1->zCoord = (double)baseZ + (double)posZ;
+
+        // floor(base + local) == base + floor(local) for an integer base, so the
+        // block the march lands on is the one the double path would have picked.
+        // No Vec3D needed here (nor in rayTraceBlocks' double-precision path
+        // further down) -- the original decompiled Java built one purely to
+        // hold intermediate x/y/z fields that are never read back afterward.
+        startX = JavaArithmetic::intAdd(baseX, MathHelper::floor_float(posX));
+
+        if (byte0 == 5)
+        {
+            startX = JavaArithmetic::intSub(startX, 1);
+        }
+
+        startY = JavaArithmetic::intAdd(baseY, MathHelper::floor_float(posY));
+
+        if (byte0 == 1)
+        {
+            startY = JavaArithmetic::intSub(startY, 1);
+        }
+
+        startZ = JavaArithmetic::intAdd(baseZ, MathHelper::floor_float(posZ));
+
+        if (byte0 == 3)
+        {
+            startZ = JavaArithmetic::intSub(startZ, 1);
+        }
+
+        int_t j2 = world->getBlockId(startX, startY, startZ);
+        int_t k2 = world->getBlockMetadata(startX, startY, startZ);
+        Block* block1 = Block::blocksList[j2];
+
+        if ((!ignoreNonCollidable || block1 == nullptr || block1->getCollisionBoundingBoxFromPool(world, startX, startY, startZ) != nullptr)
+            && j2 > 0 && block1->canCollideCheck(k2, stopOnLiquid))
+        {
+            MovingObjectPosition* movingObjectPosition1 = block1->collisionRayTrace(world, startX, startY, startZ, vec1, vec2);
+            if (movingObjectPosition1 != nullptr)
+            {
+                return movingObjectPosition1;
+            }
+        }
+    }
+
+    return nullptr;
+}
+}
+#endif
+
+MovingObjectPosition* World::rayTraceBlocks(Vec3D* vec1, Vec3D* vec2, bool flag, bool flag1)
+{
+    if (std::isnan(vec1->xCoord) || std::isnan(vec1->yCoord) || std::isnan(vec1->zCoord))
+    {
+        return nullptr;
+    }
+    
+    if (std::isnan(vec2->xCoord) || std::isnan(vec2->yCoord) || std::isnan(vec2->zCoord))
+    {
+        return nullptr;
+    }
+    
+    int endX = MathHelper::floor_double(vec2->xCoord);
+    int endY = MathHelper::floor_double(vec2->yCoord);
+    int endZ = MathHelper::floor_double(vec2->zCoord);
+    int startX = MathHelper::floor_double(vec1->xCoord);
+    int startY = MathHelper::floor_double(vec1->yCoord);
+    int startZ = MathHelper::floor_double(vec1->zCoord);
+    int blockId = getBlockId(startX, startY, startZ);
+    int metadata = getBlockMetadata(startX, startY, startZ);
+    Block* block = Block::blocksList[blockId];
+    
+    if ((!flag1 || block == nullptr || block->getCollisionBoundingBoxFromPool(this, startX, startY, startZ) != nullptr) 
+        && blockId > 0 && block->canCollideCheck(metadata, flag))
+    {
+        MovingObjectPosition* movingObjectPosition = block->collisionRayTrace(this, startX, startY, startZ, vec1, vec2);
+        if (movingObjectPosition != nullptr)
+        {
+            return movingObjectPosition;
+        }
+    }
+    
+#if PLATFORM_FLOAT_VECTOR_MATH
+    return rayMarchBlocksFloat(this, vec1, vec2, startX, startY, startZ, endX, endY, endZ, flag, flag1);
+#else
+    for (int l1 = 200; l1-- >= 0;)
+    {
+        if (std::isnan(vec1->xCoord) || std::isnan(vec1->yCoord) || std::isnan(vec1->zCoord))
+        {
+            return nullptr;
+        }
+
+        if (startX == endX && startY == endY && startZ == endZ)
+        {
+            return nullptr;
+        }
+        
+        bool flag2 = true;
+        bool flag3 = true;
+        bool flag4 = true;
+        double d = 999.0;
+        double d1 = 999.0;
+        double d2 = 999.0;
+        
+        if (endX > startX)
+        {
+            d = (double)startX + 1.0;
+        }
+        else if (endX < startX)
+        {
+            d = (double)startX + 0.0;
+        }
+        else
+        {
+            flag2 = false;
+        }
+        
+        if (endY > startY)
+        {
+            d1 = (double)startY + 1.0;
+        }
+        else if (endY < startY)
+        {
+            d1 = (double)startY + 0.0;
+        }
+        else
+        {
+            flag3 = false;
+        }
+        
+        if (endZ > startZ)
+        {
+            d2 = (double)startZ + 1.0;
+        }
+        else if (endZ < startZ)
+        {
+            d2 = (double)startZ + 0.0;
+        }
+        else
+        {
+            flag4 = false;
+        }
+        
+        double d3 = 999.0;
+        double d4 = 999.0;
+        double d5 = 999.0;
+        double d6 = vec2->xCoord - vec1->xCoord;
+        double d7 = vec2->yCoord - vec1->yCoord;
+        double d8 = vec2->zCoord - vec1->zCoord;
+        
+        if (flag2)
+        {
+            d3 = (d - vec1->xCoord) / d6;
+        }
+        
+        if (flag3)
+        {
+            d4 = (d1 - vec1->yCoord) / d7;
+        }
+        
+        if (flag4)
+        {
+            d5 = (d2 - vec1->zCoord) / d8;
+        }
+        
+        unsigned char byte0 = 0;
+        
+        if (d3 < d4 && d3 < d5)
+        {
+            if (endX > startX)
+            {
+                byte0 = 4;
+            }
+            else
+            {
+                byte0 = 5;
+            }
+            
+            vec1->xCoord = d;
+            vec1->yCoord += d7 * d3;
+            vec1->zCoord += d8 * d3;
+        }
+        else if (d4 < d5)
+        {
+            if (endY > startY)
+            {
+                byte0 = 0;
+            }
+            else
+            {
+                byte0 = 1;
+            }
+            
+            vec1->xCoord += d6 * d4;
+            vec1->yCoord = d1;
+            vec1->zCoord += d8 * d4;
+        }
+        else
+        {
+            if (endZ > startZ)
+            {
+                byte0 = 2;
+            }
+            else
+            {
+                byte0 = 3;
+            }
+            
+            vec1->xCoord += d6 * d5;
+            vec1->yCoord += d7 * d5;
+            vec1->zCoord = d2;
+        }
+        
+        // No Vec3D needed here -- the original decompiled Java built one
+        // (Vec3D.createVector) purely to hold intermediate x/y/z fields that
+        // are never read back afterward; this march step runs up to 200
+        // times per rayTraceBlocks() call (every frame for the block-picking
+        // reticle, EntityRenderer.cpp), so that was a dead pooled allocation
+        // every iteration.
+        startX = MathHelper::floor_double(vec1->xCoord);
+
+        if (byte0 == 5)
+        {
+            startX = JavaArithmetic::intSub(startX, 1);
+        }
+
+        startY = MathHelper::floor_double(vec1->yCoord);
+
+        if (byte0 == 1)
+        {
+            startY = JavaArithmetic::intSub(startY, 1);
+        }
+
+        startZ = MathHelper::floor_double(vec1->zCoord);
+
+        if (byte0 == 3)
+        {
+            startZ = JavaArithmetic::intSub(startZ, 1);
+        }
+        
+        int j2 = getBlockId(startX, startY, startZ);
+        int k2 = getBlockMetadata(startX, startY, startZ);
+        Block* block1 = Block::blocksList[j2];
+        
+        if ((!flag1 || block1 == nullptr || block1->getCollisionBoundingBoxFromPool(this, startX, startY, startZ) != nullptr) 
+            && j2 > 0 && block1->canCollideCheck(k2, flag))
+        {
+            MovingObjectPosition* movingObjectPosition1 = block1->collisionRayTrace(this, startX, startY, startZ, vec1, vec2);
+            if (movingObjectPosition1 != nullptr)
+            {
+                return movingObjectPosition1;
+            }
+        }
+    }
+
+    return nullptr;
+#endif
+}
+
+MovingObjectPosition *World::rayTraceBlocks_do_do(Vec3D *start, Vec3D *end, bool stopOnLiquid, bool ignoreNonCollidable)
+{
+    return rayTraceBlocks(start, end, stopOnLiquid, ignoreNonCollidable);
+}
+
+
+void World::playSoundAtEntity(Entity* entity, const jstring& soundName, float volume, float pitch)
+{
+    for (size_t i = 0; i < worldAccesses.size(); i++)
+    {
+        worldAccesses[i]->playSound(soundName, entity->posX, entity->posY - (double)entity->yOffset, entity->posZ, volume, pitch);
+    }
+}
+
+void World::playSoundEffect(double x, double y, double z, const jstring& soundName, float volume, float pitch)
+{
+    for (size_t i = 0; i < worldAccesses.size(); i++)
+    {
+        worldAccesses[i]->playSound(soundName, x, y, z, volume, pitch);
+    }
+}
+
+void World::playRecord(const jstring& recordName, int x, int y, int z)
+{
+    for (size_t i = 0; i < worldAccesses.size(); i++)
+    {
+        worldAccesses[i]->playRecord(recordName, x, y, z);
+    }
+}
+
+void World::spawnParticle(const jstring& particleName, double x, double y, double z, double velX, double velY, double velZ)
+{
+    for (size_t i = 0; i < worldAccesses.size(); i++)
+    {
+        worldAccesses[i]->spawnParticle(particleName, x, y, z, velX, velY, velZ);
+    }
+}
+
+bool World::addWeatherEffect(Entity* entity)
+{
+    weatherEffects.push_back(entity);
+    return true;
+}
+
+bool World::entityJoinedWorld(Entity* entity)
+{
+    int chunkX = MathHelper::floor_double(entity->posX * 0.0625);
+    int chunkZ = MathHelper::floor_double(entity->posZ * 0.0625);
+    bool flag = false;
+    
+    if (entity->isPlayer())
+    {
+        flag = true;
+    }
+
+    if (flag || chunkExists(chunkX, chunkZ))
+    {
+        // Java can harmlessly keep the same object in an ArrayList more than once:
+        // removing one reference does not destroy the object while another reference
+        // still exists.  In C++ loadedEntityList owns its entries, so a duplicate turns
+        // into a dangling pointer as soon as updateEntities() deletes the first copy.
+        // changeWorld() exercises this path by joining the transferred player and then
+        // calling spawnPlayerWithLoadedChunks() for that same player.
+        if (std::find(loadedEntityList.begin(), loadedEntityList.end(), entity) != loadedEntityList.end())
+            return true;
+
+        if (entity->isPlayer())
+        {
+            EntityPlayer* entityPlayer = static_cast<EntityPlayer*>(entity);
+            playerEntities.push_back(entityPlayer);
+            updateAllPlayersSleepingFlag();
+        }
+        
+        getChunkFromChunkCoords(chunkX, chunkZ)->addEntity(entity);
+        loadedEntityList.push_back(entity);
+        trackLoadedEntityPointer(entity);
+        entityCountsDirty = true;
+        obtainEntitySkin(entity);
+#if PLATFORM_DSI
+        if (g_dsiLanEntitySpawned != nullptr)
+            g_dsiLanEntitySpawned(entity);
+#endif
+        return true;
+    }
+    
+    return false;
+}
+
+void World::obtainEntitySkin(Entity* entity)
+{
+    for (size_t i = 0; i < worldAccesses.size(); i++)
+    {
+        worldAccesses[i]->obtainEntitySkin(entity);
+    }
+}
+
+void World::releaseEntitySkin(Entity* entity)
+{
+    for (size_t i = 0; i < worldAccesses.size(); i++)
+    {
+        worldAccesses[i]->releaseEntitySkin(entity);
+    }
+}
+
+void World::onEntityRemoved(Entity* entity)
+{
+    if (villageCollectionObj != nullptr)
+        villageCollectionObj->onEntityRemoved(entity);
+
+    // Java's entity references keep their targets alive until the holder drops
+    // the reference. In C++ the removed entity is destroyed immediately after
+    // this hook, so old-AI EntityCreature targets must be cleared before that
+    // happens or the next AI tick can dereference freed memory. Compare pointer
+    // values only; the target is still valid here and is not dereferenced.
+    for (Entity *loaded : loadedEntityList)
+    {
+        if (loaded == nullptr || loaded == entity)
+            continue;
+#if PLATFORM_DSI
+        // Dropped items, arrows and the like are never creatures: a virtual
+        // call instead of a dynamic_cast for each of them (a removal walks the
+        // whole list, and an explosion's drops die together).
+        if (!loaded->isLiving())
+            continue;
+#endif
+        EntityCreature *creature = dynamic_cast<EntityCreature *>(loaded);
+        if (creature != nullptr && creature->getTarget() == entity)
+            creature->setTarget(nullptr);
+    }
+}
+
+void World::setEntityDead(Entity* entity)
+{
+    if (entity->riddenByEntity != nullptr)
+    {
+        entity->riddenByEntity->mountEntity(nullptr);
+    }
+    
+    if (entity->ridingEntity != nullptr)
+    {
+        entity->mountEntity(nullptr);
+    }
+    
+    entity->setEntityDead();
+    
+    if (entity->isPlayer())
+    {
+        auto it = std::find(playerEntities.begin(), playerEntities.end(), static_cast<EntityPlayer*>(entity));
+        if (it != playerEntities.end())
+        {
+            playerEntities.erase(it);
+        }
+        updateAllPlayersSleepingFlag();
+    }
+}
+
+void World::detachEntityForWorldChange(Entity *entity)
+{
+    if (entity == nullptr)
+        return;
+
+    loadedEntityList.erase(std::remove(loadedEntityList.begin(), loadedEntityList.end(), entity), loadedEntityList.end());
+    untrackLoadedEntityPointer(entity);
+    entityCountsDirty = true;
+    unloadedEntityList.erase(std::remove(unloadedEntityList.begin(), unloadedEntityList.end(), entity), unloadedEntityList.end());
+    weatherEffects.erase(std::remove(weatherEffects.begin(), weatherEffects.end(), entity), weatherEffects.end());
+
+    if (entity->isPlayer())
+        playerEntities.erase(std::remove(playerEntities.begin(), playerEntities.end(), static_cast<EntityPlayer*>(entity)), playerEntities.end());
+
+    if (entity->addedToChunk)
+    {
+        Chunk *chunk = getChunkIfExists(entity->chunkCoordX, entity->chunkCoordZ);
+        if (chunk != nullptr)
+            chunk->removeEntity(entity);
+    }
+    if (chunkProvider != nullptr)
+        chunkProvider->removeEntityFromLoadedChunks(entity);
+    entity->addedToChunk = false;
+}
+
+void World::addWorldAccess(IWorldAccess* worldAccess)
+{
+    worldAccesses.push_back(worldAccess);
+}
+
+void World::removeWorldAccess(IWorldAccess* worldAccess)
+{
+    auto it = std::find(worldAccesses.begin(), worldAccesses.end(), worldAccess);
+    if (it != worldAccesses.end())
+    {
+        worldAccesses.erase(it);
+    }
+}
+
+std::vector<AxisAlignedBB*> &World::getCollidingBoundingBoxes(Entity* entity, AxisAlignedBB* aabb)
+{
+    collidingBoundingBoxes.clear();
+    
+#if PLATFORM_FAST_BLOCK_COLLISIONS
+    platformCollectBlockCollisions(this, aabb, collidingBoundingBoxes);
+#else
+    int minX = MathHelper::floor_double(aabb->minX);
+    int maxX = MathHelper::floor_double(aabb->maxX + 1.0);
+    int minY = MathHelper::floor_double(aabb->minY);
+    int maxY = MathHelper::floor_double(aabb->maxY + 1.0);
+    int minZ = MathHelper::floor_double(aabb->minZ);
+    int maxZ = MathHelper::floor_double(aabb->maxZ + 1.0);
+    
+    for (int x = minX; x < maxX; x++)
+    {
+        for (int z = minZ; z < maxZ; z++)
+        {
+            if (!blockExists(x, 64, z))
+            {
+                continue;
+            }
+            
+            for (int y = minY - 1; y < maxY; y++)
+            {
+                Block* block = Block::blocksList[getBlockId(x, y, z)];
+                if (block != nullptr)
+                {
+                    block->getCollidingBoundingBoxes(this, x, y, z, aabb, collidingBoundingBoxes);
+                }
+            }
+        }
+    }
+#endif
+    
+    double d = 0.25;
+    const auto& list = getEntitiesWithinAABBExcludingEntity(entity, aabb->expand(d, d, d));
+    
+    for (size_t j2 = 0; j2 < list.size(); j2++)
+    {
+        AxisAlignedBB* aabb1 = list[j2]->getBoundingBox();
+        if (aabb1 != nullptr && aabb1->intersectsWith(aabb))
+        {
+            collidingBoundingBoxes.push_back(aabb1);
+        }
+        
+        aabb1 = entity->getCollisionBox(list[j2]);
+        if (aabb1 != nullptr && aabb1->intersectsWith(aabb))
+        {
+            collidingBoundingBoxes.push_back(aabb1);
+        }
+    }
+    
+    return collidingBoundingBoxes;
+}
+
+#if PLATFORM_EARLY_COLLISION_EXIT
+bool World::hasCollidingBoundingBoxes(Entity *entity, AxisAlignedBB *aabb)
+{
+    if (platformHasBlockCollision(this, aabb, collidingBoundingBoxes))
+        return true;
+
+    const double expansion = 0.25;
+    const auto &entities = getEntitiesWithinAABBExcludingEntity(
+        entity, aabb->expand(expansion, expansion, expansion));
+
+    for (Entity *other : entities)
+    {
+        AxisAlignedBB *collision = other->getBoundingBox();
+        if (collision != nullptr && collision->intersectsWith(aabb))
+            return true;
+
+        collision = entity->getCollisionBox(other);
+        if (collision != nullptr && collision->intersectsWith(aabb))
+            return true;
+    }
+
+    return false;
+}
+#endif
+
+#if PLATFORM_FLOAT_COLLISION_SWEEP
+void World::collectCollisionSweep(Entity *entity, AxisAlignedBB *aabb, PlatformCollisionSweep &sweep)
+{
+    platformCollectBlockCollisionSweep(this, aabb, sweep);
+
+#if PLATFORM_DSI
+    // Only boats and minecarts have a collision box (Entity::getBoundingBox()
+    // and getCollisionBox() are null for everything else), so with none ever
+    // loaded and a mover that is neither, the scan below cannot add a box. It
+    // was ~4% of a mob tick (a chunk walk and an AABB test per neighbour).
+    if (!g_dsiCollidableEntitySeen && !entity->dsiHasCollisionBox())
+        return;
+#endif
+    const double d = 0.25;
+    const auto &list = getEntitiesWithinAABBExcludingEntity(entity, aabb->expand(d, d, d));
+
+    for (size_t j2 = 0; j2 < list.size(); j2++)
+    {
+        AxisAlignedBB *aabb1 = list[j2]->getBoundingBox();
+        if (aabb1 != nullptr && aabb1->intersectsWith(aabb))
+        {
+            platformAppendCollisionSweepBox(sweep, aabb1);
+        }
+
+        aabb1 = entity->getCollisionBox(list[j2]);
+        if (aabb1 != nullptr && aabb1->intersectsWith(aabb))
+        {
+            platformAppendCollisionSweepBox(sweep, aabb1);
+        }
+    }
+}
+#endif
+
+int World::calculateSkylightSubtracted(float partialTicks)
+{
+    float celestialAngle = getCelestialAngle(partialTicks);
+    float f2 = 1.0f - (MathHelper::cos(celestialAngle * 3.1415927f * 2.0f) * 2.0f + 0.5f);
+    
+    if (f2 < 0.0f)
+    {
+        f2 = 0.0f;
+    }
+    
+    if (f2 > 1.0f)
+    {
+        f2 = 1.0f;
+    }
+    
+    f2 = 1.0f - f2;
+    f2 = (float)((double)f2 * (1.0 - (double)(getRainStrengthInterpolated(partialTicks) * 5.0f) / 16.0));
+    f2 = (float)((double)f2 * (1.0 - (double)(getThunderStrengthInterpolated(partialTicks) * 5.0f) / 16.0));
+    f2 = 1.0f - f2;
+    
+    return (int)(f2 * 11.0f);
+}
+
+Vec3D* World::getSkyColor(Entity* entity, float partialTicks)
+{
+    float celestialAngle = getCelestialAngle(partialTicks);
+    float f2 = MathHelper::cos(celestialAngle * 3.1415927f * 2.0f) * 2.0f + 0.5f;
+    
+    if (f2 < 0.0f)
+    {
+        f2 = 0.0f;
+    }
+    
+    if (f2 > 1.0f)
+    {
+        f2 = 1.0f;
+    }
+    
+    int i = MathHelper::floor_double(entity->posX);
+    int j = MathHelper::floor_double(entity->posZ);
+    BiomeGenBase *biome = getBiomeGenForCoords(i, j);
+    float f3 = biome != nullptr ? biome->getFloatTemperature() : BiomeGenBase::plains->getFloatTemperature();
+    int k = (biome != nullptr ? biome : BiomeGenBase::plains)->getSkyColorByTemp(f3);
+    
+    float f4 = (float)(k >> 16 & 0xff) / 255.0f;
+    float f5 = (float)(k >> 8 & 0xff) / 255.0f;
+    float f6 = (float)(k & 0xff) / 255.0f;
+    
+    f4 *= f2;
+    f5 *= f2;
+    f6 *= f2;
+    
+    float f7 = getRainStrengthInterpolated(partialTicks);
+    if (f7 > 0.0f)
+    {
+        float f8 = (f4 * 0.3f + f5 * 0.59f + f6 * 0.11f) * 0.6f;
+        float f10 = 1.0f - f7 * 0.75f;
+        f4 = f4 * f10 + f8 * (1.0f - f10);
+        f5 = f5 * f10 + f8 * (1.0f - f10);
+        f6 = f6 * f10 + f8 * (1.0f - f10);
+    }
+    
+    float f9 = getThunderStrengthInterpolated(partialTicks);
+    if (f9 > 0.0f)
+    {
+        float f11 = (f4 * 0.3f + f5 * 0.59f + f6 * 0.11f) * 0.2f;
+        float f13 = 1.0f - f9 * 0.75f;
+        f4 = f4 * f13 + f11 * (1.0f - f13);
+        f5 = f5 * f13 + f11 * (1.0f - f13);
+        f6 = f6 * f13 + f11 * (1.0f - f13);
+    }
+    
+    if (field_27172_i > 0)
+    {
+        float f12 = (float)field_27172_i - partialTicks;
+        if (f12 > 1.0f)
+        {
+            f12 = 1.0f;
+        }
+        f12 *= 0.45f;
+        f4 = f4 * (1.0f - f12) + 0.8f * f12;
+        f5 = f5 * (1.0f - f12) + 0.8f * f12;
+        f6 = f6 * (1.0f - f12) + 1.0f * f12;
+    }
+    
+    return Vec3D::createVector(f4, f5, f6);
+}
+
+float World::getCelestialAngle(float partialTicks)
+{
+    return worldProvider->calculateCelestialAngle(worldInfo->getWorldTime(), partialTicks);
+}
+
+float World::func_35464_b(float partialTicks)
+{
+    float value = 1.0f - (MathHelper::cos(getCelestialAngle(partialTicks) * 3.14159265358979323846f * 2.0f) * 2.0f + 0.2f);
+    if (value < 0.0f) value = 0.0f;
+    if (value > 1.0f) value = 1.0f;
+    value = 1.0f - value;
+    value *= 1.0f - getRainStrengthInterpolated(partialTicks) * 5.0f / 16.0f;
+    value *= 1.0f - getThunderStrengthInterpolated(partialTicks) * 5.0f / 16.0f;
+    return value * 0.8f + 0.2f;
+}
+
+Vec3D* World::getCloudFogColor(float partialTicks)
+{
+    float celestialAngle = getCelestialAngle(partialTicks);
+    float f2 = MathHelper::cos(celestialAngle * 3.1415927f * 2.0f) * 2.0f + 0.5f;
+    
+    if (f2 < 0.0f)
+    {
+        f2 = 0.0f;
+    }
+    
+    if (f2 > 1.0f)
+    {
+        f2 = 1.0f;
+    }
+    
+    float f3 = (float)(field_1019_F >> 16 & 255LL) / 255.0f;
+    float f4 = (float)(field_1019_F >> 8 & 255LL) / 255.0f;
+    float f5 = (float)(field_1019_F & 255LL) / 255.0f;
+    
+    float f6 = getRainStrengthInterpolated(partialTicks);
+    if (f6 > 0.0f)
+    {
+        float f7 = (f3 * 0.3f + f4 * 0.59f + f5 * 0.11f) * 0.6f;
+        float f9 = 1.0f - f6 * 0.95f;
+        f3 = f3 * f9 + f7 * (1.0f - f9);
+        f4 = f4 * f9 + f7 * (1.0f - f9);
+        f5 = f5 * f9 + f7 * (1.0f - f9);
+    }
+    
+    f3 *= f2 * 0.9f + 0.1f;
+    f4 *= f2 * 0.9f + 0.1f;
+    f5 *= f2 * 0.85f + 0.15f;
+    
+    float f8 = getThunderStrengthInterpolated(partialTicks);
+    if (f8 > 0.0f)
+    {
+        float f10 = (f3 * 0.3f + f4 * 0.59f + f5 * 0.11f) * 0.2f;
+        float f11 = 1.0f - f8 * 0.95f;
+        f3 = f3 * f11 + f10 * (1.0f - f11);
+        f4 = f4 * f11 + f10 * (1.0f - f11);
+        f5 = f5 * f11 + f10 * (1.0f - f11);
+    }
+    
+    return Vec3D::createVector(f3, f4, f5);
+}
+
+int_t World::getMoonPhase(float partialTicks)
+{
+    return worldProvider != nullptr ? worldProvider->getMoonPhase(worldInfo->getWorldTime(), partialTicks) : 0;
+}
+
+float World::getCelestialAngleRadians(float partialTicks)
+{
+    return getCelestialAngle(partialTicks) * 3.14159265358979323846f * 2.0f;
+}
+
+Vec3D *World::drawClouds(float partialTicks)
+{
+    return getCloudFogColor(partialTicks);
+}
+
+Vec3D* World::getFogColor(float partialTicks)
+{
+    float celestialAngle = getCelestialAngle(partialTicks);
+    return worldProvider->getFogColor(celestialAngle, partialTicks);
+}
+
+int World::findTopSolidBlock(int x, int z)
+{
+    Chunk* chunk = getChunkFromBlockCoords(x, z);
+    int y = WorldHeight::MAX_Y;
+    x &= 0xf;
+    z &= 0xf;
+    
+    while (y > 0)
+    {
+        int blockId = chunk->getBlockID(x, y, z);
+        Material* material = (blockId != 0) ? Block::blocksList[blockId]->blockMaterial : Material::air;
+        
+        if (!material->getIsSolid() && !material->getIsLiquid())
+        {
+            y--;
+        }
+        else
+        {
+            return y + 1;
+        }
+    }
+    
+    return -1;
+}
+
+float World::getStarBrightness(float partialTicks)
+{
+    float celestialAngle = getCelestialAngle(partialTicks);
+    float f2 = 1.0f - (MathHelper::cos(celestialAngle * 3.1415927f * 2.0f) * 2.0f + 0.75f);
+    
+    if (f2 < 0.0f)
+    {
+        f2 = 0.0f;
+    }
+    
+    if (f2 > 1.0f)
+    {
+        f2 = 1.0f;
+    }
+    
+    return f2 * f2 * 0.5f;
+}
+
+void World::scheduleBlockUpdate(int x, int y, int z, int blockId, int delay)
+{
+    const int RANGE = 8;
+
+    // Immediate updates do not need a heap allocation. The previous code
+    // allocated NextTickListEntry and returned without deleting it.
+    if (scheduledUpdatesAreImmediate)
+    {
+        if (checkChunksExist(JavaArithmetic::intSub(x, RANGE), JavaArithmetic::intSub(y, RANGE), JavaArithmetic::intSub(z, RANGE),
+                             JavaArithmetic::intAdd(x, RANGE), JavaArithmetic::intAdd(y, RANGE), JavaArithmetic::intAdd(z, RANGE)))
+        {
+            int currentBlockId = getBlockId(x, y, z);
+            if (currentBlockId == blockId && currentBlockId > 0)
+            {
+#if PLATFORM_DSI
+                // Immediate updates used to recurse: a fluid's updateTick() flows into
+                // the next block, whose onBlockAdded() schedules the next update, which
+                // runs at once, and so on. Every block the water falls or spreads is
+                // another ~300 bytes of stack, and a long drop or a lava cavern ran
+                // the 16 KB DTCM stack into the sine table and the block lookups
+                // (debug logs b3dcb621, 92e3df43: "SIN_TABLE had 64 corrupt entries"
+                // right after a populate stage) -- worst in the Nether, whose hell
+                // lava and fortress entrances use this path, where the corrupted
+                // tables left the loading screen hanging. A nested request is queued
+                // and the outermost call drains the queue in a loop: the same updates
+                // run (breadth first instead of depth first) at constant stack depth.
+                if (dsiImmediateDraining)
+                {
+                    dsiImmediatePending.push_back({x, y, z, currentBlockId});
+                    return;
+                }
+                struct DrainGuard
+                {
+                    World *world;
+                    ~DrainGuard() { world->dsiImmediateDraining = false; }
+                } guard{this};
+                dsiImmediateDraining = true;
+                Block::blocksList[currentBlockId]->updateTick(this, x, y, z, rand);
+                dsiRunImmediateQueue();
+#else
+                Block::blocksList[currentBlockId]->updateTick(this, x, y, z, rand);
+#endif
+            }
+        }
+        return;
+    }
+
+    if (!checkChunksExist(JavaArithmetic::intSub(x, RANGE), JavaArithmetic::intSub(y, RANGE), JavaArithmetic::intSub(z, RANGE),
+                          JavaArithmetic::intAdd(x, RANGE), JavaArithmetic::intAdd(y, RANGE), JavaArithmetic::intAdd(z, RANGE)))
+    {
+        return;
+    }
+
+    const long_t scheduledTime = blockId > 0
+        ? JavaArithmetic::longAdd(static_cast<long_t>(delay), worldInfo->getWorldTime())
+        : 0;
+
+#if PLATFORM_PC_LEGACY && PC_LEGACY_TICK_SCHEDULER
+    if (pcLegacyTickScheduler == nullptr)
+        pcLegacyTickScheduler = new PcLegacyTickScheduler();
+    pcLegacyTickScheduler->schedule(x, y, z, blockId, scheduledTime);
+#else
+    NextTickListEntry* entry = new NextTickListEntry(x, y, z, blockId);
+    entry->setScheduledTime(scheduledTime);
+
+    auto inserted = scheduledTickSet.insert(entry);
+    if (inserted.second)
+    {
+        scheduledTickTreeSet.insert(entry);
+    }
+    else
+    {
+        // Duplicate update: the HashSet equivalent kept the old entry. The new
+        // candidate must be destroyed or it leaks on every duplicate schedule.
+        delete entry;
+    }
+#endif
+}
+
+#if PLATFORM_DSI
+void World::dsiRunImmediateQueue()
+{
+    // A flow always ends (levels decay); the cap only guards a bug.
+    for (int guardCount = 0; dsiImmediateHead < dsiImmediatePending.size() && guardCount < 20000; ++guardCount)
+    {
+        if (dsiImmediateDeadlineUs != 0 && (guardCount & 7) == 0 &&
+            PlatformCompat::getMonotonicMicros() >= dsiImmediateDeadlineUs)
+            return; // the rest waits for dsiDrainImmediateUpdates()
+        const DsiImmediateUpdate next = dsiImmediatePending[dsiImmediateHead++];
+        if (dsiImmediateHead >= 256 && dsiImmediateHead * 2 >= dsiImmediatePending.size())
+        {
+            dsiImmediatePending.erase(dsiImmediatePending.begin(),
+                dsiImmediatePending.begin() + (std::ptrdiff_t)dsiImmediateHead);
+            dsiImmediateHead = 0;
+        }
+        const int_t id = getBlockId(next.x, next.y, next.z);
+        if (id == next.id && id > 0)
+            Block::blocksList[id]->updateTick(this, next.x, next.y, next.z, rand);
+    }
+    dsiImmediatePending.clear();
+    dsiImmediateHead = 0;
+}
+
+bool World::dsiDrainImmediateUpdates(std::uint64_t deadlineUs)
+{
+    if (!dsiHasPendingImmediateUpdates() || dsiImmediateDraining)
+        return !dsiHasPendingImmediateUpdates();
+    const bool wasImmediate = scheduledUpdatesAreImmediate;
+    const std::uint64_t previousDeadline = dsiImmediateDeadlineUs;
+    scheduledUpdatesAreImmediate = true;
+    dsiImmediateDeadlineUs = deadlineUs;
+    dsiImmediateDraining = true;
+    dsiRunImmediateQueue();
+    dsiImmediateDraining = false;
+    dsiImmediateDeadlineUs = previousDeadline;
+    scheduledUpdatesAreImmediate = wasImmediate;
+    return !dsiHasPendingImmediateUpdates();
+}
+#endif
+
+void World::scheduleBlockUpdateFromLoad(int_t x, int_t y, int_t z, int_t blockId, int_t delay)
+{
+    const long_t scheduledTime = blockId > 0
+        ? JavaArithmetic::longAdd(static_cast<long_t>(delay), worldInfo->getWorldTime())
+        : 0;
+
+#if PLATFORM_PC_LEGACY && PC_LEGACY_TICK_SCHEDULER
+    if (pcLegacyTickScheduler == nullptr)
+        pcLegacyTickScheduler = new PcLegacyTickScheduler();
+    pcLegacyTickScheduler->schedule(x, y, z, blockId, scheduledTime);
+#else
+    NextTickListEntry *entry = new NextTickListEntry(x, y, z, blockId);
+    entry->setScheduledTime(scheduledTime);
+
+    auto inserted = scheduledTickSet.insert(entry);
+    if (inserted.second)
+    {
+        scheduledTickTreeSet.insert(entry);
+    }
+    else
+        delete entry;
+#endif
+}
+
+std::vector<NextTickListEntry *> World::getPendingBlockUpdates(Chunk *chunk, bool remove)
+{
+    std::vector<NextTickListEntry *> result;
+    if (chunk == nullptr)
+        return result;
+
+#if PLATFORM_PC_LEGACY && PC_LEGACY_TICK_SCHEDULER
+    if (pcLegacyTickScheduler == nullptr)
+        return result;
+    return pcLegacyTickScheduler->getPendingForChunk(chunk->xPosition, chunk->zPosition, remove);
+#else
+    const int_t minX = JavaArithmetic::intShl(chunk->xPosition, 4);
+    const int_t maxX = JavaArithmetic::intAdd(minX, 16);
+    const int_t minZ = JavaArithmetic::intShl(chunk->zPosition, 4);
+    const int_t maxZ = JavaArithmetic::intAdd(minZ, 16);
+
+    // Snapshotted into a vector first (rather than iterating scheduledTickSet
+    // directly) so the optional erase below -- which mutates that same set --
+    // never invalidates the iteration. This function's only caller
+    // (AnvilChunkLoader, at chunk-save time) doesn't need any particular
+    // order: each NextTickListEntry is a self-contained {blockId,x,y,z,time}
+    // record, so which order they're written to NBT in has no effect on
+    // reload.
+    if (!remove)
+    {
+        // Nothing is erased: walk the set itself (same order as a snapshot of
+        // it) instead of copying every scheduled tick in the world per save.
+        for (NextTickListEntry *entry : scheduledTickSet)
+        {
+            if (entry == nullptr || entry->xCoord < minX || entry->xCoord >= maxX ||
+                entry->zCoord < minZ || entry->zCoord >= maxZ)
+                continue;
+            result.push_back(entry);
+        }
+        return result;
+    }
+    const std::vector<NextTickListEntry *> pendingSnapshot(scheduledTickSet.begin(), scheduledTickSet.end());
+    for (NextTickListEntry *entry : pendingSnapshot)
+    {
+        if (entry == nullptr || entry->xCoord < minX || entry->xCoord >= maxX ||
+            entry->zCoord < minZ || entry->zCoord >= maxZ)
+            continue;
+
+        result.push_back(entry);
+        if (remove)
+        {
+            scheduledTickTreeSet.erase(entry);
+            scheduledTickSet.erase(entry);
+        }
+    }
+
+    return result;
+#endif
+}
+
+#if PLATFORM_BOUNDED_PATHFIND
+// Per-tick A* path search budget (round-robin across all mobs). Reset at the
+// start of every updateEntities() pass and consumed by getPathToEntity()/
+// getEntityPathToXYZ(). A single world ticks on PS2, so a file-static is enough.
+static int_t s_pathfindBudgetThisTick = 0;
+#endif
+
+void World::trackLoadedEntityPointer(Entity *entity)
+{
+#if PLATFORM_PC_LEGACY
+    if (entity != nullptr)
+        loadedEntityPointerSet.insert(entity);
+#elif PLATFORM_PS2
+    if (entity != nullptr && !loadedEntityPointerIndexOverflow && !loadedEntityPointerIndex.insert(entity))
+        loadedEntityPointerIndexOverflow = true;
+#elif PLATFORM_DSI
+    (void)entity;
+    ++loadedEntityEpoch;
+#else
+    (void)entity;
+#endif
+}
+
+void World::untrackLoadedEntityPointer(Entity *entity)
+{
+#if PLATFORM_PC_LEGACY
+    if (entity != nullptr)
+        loadedEntityPointerSet.erase(entity);
+#elif PLATFORM_PS2
+    if (entity != nullptr && !loadedEntityPointerIndexOverflow)
+        loadedEntityPointerIndex.erase(entity);
+#elif PLATFORM_DSI
+    (void)entity;
+    ++loadedEntityEpoch;
+#else
+    (void)entity;
+#endif
+}
+
+void World::rebuildLoadedEntityPointerSet() const
+{
+#if PLATFORM_PC_LEGACY
+    loadedEntityPointerSet.clear();
+    loadedEntityPointerSet.insert(loadedEntityList.begin(), loadedEntityList.end());
+#elif PLATFORM_PS2
+    loadedEntityPointerIndex.clear();
+    loadedEntityPointerIndexOverflow = false;
+    for (Entity *entity : loadedEntityList)
+    {
+        if (entity != nullptr && !loadedEntityPointerIndex.insert(entity))
+        {
+            loadedEntityPointerIndexOverflow = true;
+            break;
+        }
+    }
+#endif
+}
+
+bool World::isLoadedEntityPointer(const Entity *entity) const
+{
+    if (entity == nullptr)
+        return false;
+#if PLATFORM_PC_LEGACY
+    if (loadedEntityPointerSet.size() != loadedEntityList.size())
+        rebuildLoadedEntityPointerSet();
+    return loadedEntityPointerSet.find(entity) != loadedEntityPointerSet.end();
+#elif PLATFORM_PS2
+    if (loadedEntityPointerIndexOverflow)
+    {
+        if (loadedEntityList.size() <= Ps2EntityPointerIndex::kMaxEntries)
+            rebuildLoadedEntityPointerSet();
+        if (loadedEntityPointerIndexOverflow)
+            return std::find(loadedEntityList.begin(), loadedEntityList.end(), entity) != loadedEntityList.end();
+    }
+    else if (loadedEntityPointerIndex.size() != loadedEntityList.size())
+    {
+        rebuildLoadedEntityPointerSet();
+        if (loadedEntityPointerIndexOverflow)
+            return std::find(loadedEntityList.begin(), loadedEntityList.end(), entity) != loadedEntityList.end();
+    }
+    return loadedEntityPointerIndex.contains(entity);
+#elif PLATFORM_DSI
+    const std::size_t count = loadedEntityList.size();
+    if (count <= 8)
+        return std::find(loadedEntityList.begin(), loadedEntityList.end(), entity) != loadedEntityList.end();
+    if (loadedEntitySortedEpoch != loadedEntityEpoch || loadedEntitySorted.size() != count)
+    {
+        loadedEntitySorted.assign(loadedEntityList.begin(), loadedEntityList.end());
+        std::sort(loadedEntitySorted.begin(), loadedEntitySorted.end());
+        loadedEntitySortedEpoch = loadedEntityEpoch;
+    }
+    return std::binary_search(loadedEntitySorted.begin(), loadedEntitySorted.end(), entity);
+#else
+    return std::find(loadedEntityList.begin(), loadedEntityList.end(), entity) != loadedEntityList.end();
+#endif
+}
+
+bool World::isLoadedTileEntityPointer(const TileEntity *tileEntity) const
+{
+    if (tileEntity == nullptr)
+        return false;
+    if (std::find(loadedTileEntityList.begin(), loadedTileEntityList.end(), tileEntity) != loadedTileEntityList.end())
+        return true;
+    return std::find(tileEntitiesToAdd.begin(), tileEntitiesToAdd.end(), tileEntity) != tileEntitiesToAdd.end();
+}
+
+void World::destroyEntity(Entity *entity)
+{
+    if (entity == nullptr)
+        return;
+
+    if (chunkProvider != nullptr)
+        chunkProvider->removeEntityFromLoadedChunks(entity);
+    entity->addedToChunk = false;
+    deleteWorldOwnedEntity(entity);
+}
+
+#if PLATFORM_DSI
+namespace
+{
+// Mob update scheduling (World::updateEntities / updateEntityWithOptionalForce).
+// Near mobs seen this tick and last tick, and the number of groups the near mobs
+// are split into so that about DSI_MOB_NEAR_UPDATES_PER_TICK of them update
+// each tick.
+int g_dsiNearMobsCur = 0;
+int g_dsiNearMobsPrev = 0;
+int g_dsiNearMobGroups = 1;
+
+int g_dsiNearMobsAhead = 0;
+
+bool dsiMobNeedsEveryTick(Entity *entity)
+{
+    if (!entity->isLiving())
+        return false;
+    EntityLiving *living = static_cast<EntityLiving *>(entity);
+    return living->hurtTime > 0 || !living->onGround || living->health <= 0 ||
+        std::fabs(living->motionX) > 0.12 || std::fabs(living->motionZ) > 0.12;
+}
+}
+#endif
+
+#if PLATFORM_DSI
+// The span of the mob update running now (1 = an ordinary tick); read by
+// EntityLiving::moveEntityWithHeading().
+int g_dsiMoveScale = 1;
+#endif
+
+void World::updateEntities()
+{
+    MC_ACTIVITY("world: entities");
+#if PLATFORM_DSI
+    // Last tick's count of near mobs decides this tick's grouping: with up to
+    // DSI_MOB_NEAR_UPDATES_PER_TICK of them every one updates every tick; with
+    // more, each updates one tick in ceil(count / that), staggered by entity
+    // id. The cost of a mob tick (~0.85 ms, log 7fecfe53) then stops growing
+    // with the crowd: at 25-56 entities the tick took 20-60 ms and the frame
+    // 60-186 ms.
+    g_dsiNearMobsPrev = g_dsiNearMobsCur;
+    // Near mobs counted by the pass ahead of this tick belong to it.
+    g_dsiNearMobsCur = g_dsiNearMobsAhead;
+    g_dsiNearMobsAhead = 0;
+    g_dsiNearMobGroups = g_dsiNearMobsPrev > DSI_MOB_NEAR_UPDATES_PER_TICK
+        ? (g_dsiNearMobsPrev + DSI_MOB_NEAR_UPDATES_PER_TICK - 1) / DSI_MOB_NEAR_UPDATES_PER_TICK
+        : 1;
+    ++dsiEntityTickSerial;
+#endif
+#if PLATFORM_BOUNDED_PATHFIND
+    s_pathfindBudgetThisTick = PLATFORM_PATHFIND_BUDGET_PER_TICK;
+#endif
+#if PLATFORM_PROFILE_RENDER_PHASES
+    // This function is the whole of the client tick phase named "entities",
+    // which measured 27.8ms of a 93.3ms frame for 48 loaded entities on PS2.
+    // Split it so the per-entity simulation is separable from the list
+    // bookkeeping, the unload drain and the tile-entity pass around it.
+    long_t platformPhaseStartNs = System::nanoTime();
+#endif
+    // Update weather effects
+    for (size_t i = 0; i < weatherEffects.size(); i++)
+    {
+        Entity* entity = weatherEffects[i];
+        entity->onUpdate();
+        
+        if (entity->isDead)
+        {
+            weatherEffects.erase(weatherEffects.begin() + i);
+#if PLATFORM_DSI
+            // A bolt the server spawned can sit in the loaded list too: freed
+            // here, it stayed there for a later chunk unload to queue.
+            loadedEntityList.erase(std::remove(loadedEntityList.begin(), loadedEntityList.end(), entity), loadedEntityList.end());
+            unloadedEntityList.erase(std::remove(unloadedEntityList.begin(), unloadedEntityList.end(), entity), unloadedEntityList.end());
+            untrackLoadedEntityPointer(entity);
+            entityCountsDirty = true;
+#endif
+            onEntityRemoved(entity);
+            destroyEntity(entity);
+            i--;
+        }
+    }
+    
+#if PLATFORM_PROFILE_RENDER_PHASES
+    platformProfileTickPhase("entWeather", System::nanoTime() - platformPhaseStartNs);
+    platformPhaseStartNs = System::nanoTime();
+#endif
+    // Java: loadedEntityList.removeAll(unloadedEntityList). Keep the unload
+    // list in insertion order because it is iterated immediately afterwards for
+    // chunk removal, skin release and entity-removal callbacks.
+    if (!unloadedEntityList.empty())
+    {
+#if PLATFORM_DSI
+        // Only entities still in the loaded list: one queued by a chunk unload
+        // and destroyed before this pass (online: a client column trimmed
+        // while the server's packets were removing the same mob) was freed
+        // memory here, and its skin release read a dead string (crash in
+        // releaseEntitySkin -> RenderEngine::releaseImageData, DSi online).
+        {
+            const std::unordered_set<Entity*> loadedSet(loadedEntityList.begin(), loadedEntityList.end());
+            unloadedEntityList.erase(
+                std::remove_if(unloadedEntityList.begin(), unloadedEntityList.end(),
+                    [&loadedSet](Entity* entity) { return loadedSet.find(entity) == loadedSet.end(); }),
+                unloadedEntityList.end());
+        }
+#endif
+        for (Entity *entity : unloadedEntityList)
+            untrackLoadedEntityPointer(entity);
+#if PLATFORM_PC_LEGACY
+        loadedEntityList.erase(
+            std::remove_if(loadedEntityList.begin(), loadedEntityList.end(),
+                [this](Entity* entity)
+                {
+                    return loadedEntityPointerSet.find(entity) == loadedEntityPointerSet.end();
+                }),
+            loadedEntityList.end());
+#else
+        // DSi/Wii don't maintain loadedEntityPointerSet (see
+        // trackLoadedEntityPointer()'s no-op #else above), so build a
+        // temporary membership set scoped to just this unload batch instead
+        // of a std::find scan of unloadedEntityList per surviving entity --
+        // that scan was O(loadedEntityList.size() * unloadedEntityList.size())
+        // every tick any entity unloads (leaving loaded-chunk range, dimension
+        // change, etc. -- routine during normal play, not rare), now O(n+m).
+        const std::unordered_set<Entity*> unloadedSet(unloadedEntityList.begin(), unloadedEntityList.end());
+        loadedEntityList.erase(
+            std::remove_if(loadedEntityList.begin(), loadedEntityList.end(),
+                [&unloadedSet](Entity* entity)
+                {
+                    return unloadedSet.find(entity) != unloadedSet.end();
+                }),
+            loadedEntityList.end());
+#endif
+#if PLATFORM_DSI
+        ++loadedEntityEpoch;
+#endif
+        entityCountsDirty = true;
+    }
+
+    // Remove unloaded entities from their chunks
+    for (size_t j = 0; j < unloadedEntityList.size(); j++)
+    {
+        Entity* entity = unloadedEntityList[j];
+        int chunkX = entity->chunkCoordX;
+        int chunkZ = entity->chunkCoordZ;
+        
+        if (entity->addedToChunk)
+        {
+            Chunk *chunk = getChunkIfExists(chunkX, chunkZ);
+            if (chunk != nullptr)
+                chunk->removeEntity(entity);
+        }
+    }
+    
+    for (size_t j = 0; j < unloadedEntityList.size(); j++)
+    {
+        releaseEntitySkin(unloadedEntityList[j]);
+        onEntityRemoved(unloadedEntityList[j]);
+        destroyEntity(unloadedEntityList[j]);
+    }
+    
+    unloadedEntityList.clear();
+#if PLATFORM_PROFILE_RENDER_PHASES
+    platformProfileTickPhase("entUnload", System::nanoTime() - platformPhaseStartNs);
+    platformPhaseStartNs = System::nanoTime();
+#endif
+
+    // Update loaded entities
+    for (size_t l = 0; l < loadedEntityList.size(); l++)
+    {
+        Entity* entity = loadedEntityList[l];
+        
+        if (entity->ridingEntity != nullptr)
+        {
+            if (!entity->ridingEntity->isDead && entity->ridingEntity->riddenByEntity == entity)
+            {
+                continue;
+            }
+            
+            entity->ridingEntity->riddenByEntity = nullptr;
+            entity->ridingEntity = nullptr;
+        }
+        
+        if (!entity->isDead
+#if PLATFORM_DSI
+            && entity->dsiTickedAheadFor != dsiEntityTickSerial
+#endif
+            )
+        {
+#if PLATFORM_PS2 && MC_LOG_LEVEL > 2
+            const std::uint32_t entityTickStart = platformProfileRenderPhaseBegin();
+#endif
+            updateEntity(entity);
+#if PLATFORM_PS2 && MC_LOG_LEVEL > 2
+            platformProfileEntityTick(entityTickStart, entity);
+#endif
+        }
+        
+        if (entity->isDead)
+        {
+            int chunkX = entity->chunkCoordX;
+            int chunkZ = entity->chunkCoordZ;
+            
+            if (entity->addedToChunk)
+            {
+                Chunk *chunk = getChunkIfExists(chunkX, chunkZ);
+                if (chunk != nullptr)
+                    chunk->removeEntity(entity);
+            }
+            
+            loadedEntityList.erase(
+                loadedEntityList.begin() + static_cast<std::vector<Entity *>::difference_type>(l));
+            untrackLoadedEntityPointer(entity);
+            entityCountsDirty = true;
+            l--;
+            releaseEntitySkin(entity);
+            onEntityRemoved(entity);
+            destroyEntity(entity);
+        }
+    }
+    
+#if PLATFORM_PROFILE_RENDER_PHASES
+    platformProfileTickPhase("entTick", System::nanoTime() - platformPhaseStartNs);
+    platformPhaseStartNs = System::nanoTime();
+#endif
+
+    // Update tile entities
+    updatingTileEntities = true;
+    
+    for (auto it = loadedTileEntityList.begin(); it != loadedTileEntityList.end();)
+    {
+        TileEntity* tileEntity = *it;
+        
+        if (!tileEntity->isInvalid() && tileEntity->worldObj != nullptr &&
+            blockExists(tileEntity->xCoord, tileEntity->yCoord, tileEntity->zCoord))
+        {
+            tileEntity->updateEntity();
+        }
+        
+        if (tileEntity->isInvalid())
+        {
+            notifyTileEntityRenderersRemoved(tileEntity);
+            closeContainersUsing(tileEntity);
+            it = loadedTileEntityList.erase(it);
+            const int_t chunkX = JavaArithmetic::intShr(tileEntity->xCoord, 4);
+            const int_t chunkZ = JavaArithmetic::intShr(tileEntity->zCoord, 4);
+            Chunk *chunk = getChunkIfExists(chunkX, chunkZ);
+            if (chunk != nullptr)
+                chunk->removeChunkBlockTileEntity(tileEntity->xCoord & 0xf, tileEntity->yCoord, tileEntity->zCoord & 0xf);
+            // The pending queue below is walked after this loop and would
+            // otherwise dereference this pointer -- and could even reinstall it
+            // into the chunk map. Java's list held a live reference, ours holds
+            // an address that is about to be invalid.
+            tileEntitiesToAdd.erase(std::remove(tileEntitiesToAdd.begin(), tileEntitiesToAdd.end(), tileEntity), tileEntitiesToAdd.end());
+            delete tileEntity;
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    
+    updatingTileEntities = false;
+
+    if (!tileEntitiesToRemove.empty())
+    {
+        for (TileEntity *tileEntity : tileEntitiesToRemove)
+        {
+            loadedTileEntityList.erase(
+                std::remove(loadedTileEntityList.begin(), loadedTileEntityList.end(), tileEntity),
+                loadedTileEntityList.end());
+        }
+        tileEntitiesToRemove.clear();
+    }
+    
+    if (!tileEntitiesToAdd.empty())
+    {
+        for (auto it = tileEntitiesToAdd.begin(); it != tileEntitiesToAdd.end();)
+        {
+            TileEntity* tileEntity = *it;
+            
+            if (!tileEntity->isInvalid())
+            {
+                auto findIt = std::find(loadedTileEntityList.begin(), loadedTileEntityList.end(), tileEntity);
+                if (findIt == loadedTileEntityList.end())
+                {
+                    loadedTileEntityList.push_back(tileEntity);
+                }
+                
+                const int_t chunkX = JavaArithmetic::intShr(tileEntity->xCoord, 4);
+                const int_t chunkZ = JavaArithmetic::intShr(tileEntity->zCoord, 4);
+                Chunk *chunk = getChunkIfExists(chunkX, chunkZ);
+                if (chunk != nullptr)
+                    chunk->setChunkBlockTileEntity(tileEntity->xCoord & 0xf, tileEntity->yCoord, tileEntity->zCoord & 0xf, tileEntity);
+                
+                markBlockNeedsUpdate(tileEntity->xCoord, tileEntity->yCoord, tileEntity->zCoord);
+            }
+            
+            it = tileEntitiesToAdd.erase(it);
+        }
+    }
+#if PLATFORM_PROFILE_RENDER_PHASES
+    platformProfileTickPhase("entTile", System::nanoTime() - platformPhaseStartNs);
+#endif
+}
+
+void World::addLoadedTileEntities(const std::vector<TileEntity*>& collection)
+{
+    if (updatingTileEntities)
+    {
+        for (TileEntity *tileEntity : collection)
+        {
+            if (tileEntity != nullptr &&
+                std::find(loadedTileEntityList.begin(), loadedTileEntityList.end(), tileEntity) == loadedTileEntityList.end())
+            {
+                pushUniqueTileEntity(tileEntitiesToAdd, tileEntity);
+            }
+        }
+    }
+    else
+    {
+        for (TileEntity *tileEntity : collection)
+            pushUniqueTileEntity(loadedTileEntityList, tileEntity);
+    }
+}
+
+void World::ensureEntityChunkRetention(Entity *entity)
+{
+#if PLATFORM_ENTITY_CHUNK_RETENTION
+    if (entity == nullptr || entity->isDead || entity->getChunkRetentionRadius() < 0)
+        return;
+
+    const int_t chunkX = MathHelper::floor_double(entity->posX * 0.0625);
+    const int_t chunkZ = MathHelper::floor_double(entity->posZ * 0.0625);
+    if (!chunkExists(chunkX, chunkZ))
+        getChunkFromChunkCoords(chunkX, chunkZ);
+#else
+    (void)entity;
+#endif
+}
+
+void World::prefetchEntityChunkRetention(Entity *entity)
+{
+#if PLATFORM_ENTITY_CHUNK_RETENTION
+    if (entity == nullptr || entity->isDead || entity->getChunkRetentionRadius() < 0)
+        return;
+
+    const double lookAheadTicks = 8.0;
+    const int_t chunkX = MathHelper::floor_double((entity->posX + entity->motionX * lookAheadTicks) * 0.0625);
+    const int_t chunkZ = MathHelper::floor_double((entity->posZ + entity->motionZ * lookAheadTicks) * 0.0625);
+    const int_t currentChunkX = MathHelper::floor_double(entity->posX * 0.0625);
+    const int_t currentChunkZ = MathHelper::floor_double(entity->posZ * 0.0625);
+    if ((chunkX != currentChunkX || chunkZ != currentChunkZ) &&
+        !chunkExists(chunkX, chunkZ) && isChunkInLoadRadius(chunkX, chunkZ))
+    {
+        getChunkFromChunkCoords(chunkX, chunkZ);
+    }
+#else
+    (void)entity;
+#endif
+}
+
+#if PLATFORM_DSI
+// The game tick (20 a second) lands on one display frame in three at 60 FPS,
+// on top of that frame's render: 10-12 ms of render and a 5-6 ms tick, most of
+// it the mobs, is past the 16.7 ms period, and that frame stays up for two
+// (log b0a6610f: a third of the frames, 40-45 FPS at radius 2). The mobs' part
+// of that tick runs here instead, in the idle end of the frame before, when
+// the tick is certain to run at the very start of the next frame: no frame is
+// drawn in between, so nothing is seen early or twice, and the frame that
+// runs the tick runs the rest of it. The player is never updated here.
+bool World::dsiTickEntitiesAhead(std::uint64_t deadlineUs)
+{
+    const std::uint32_t target = dsiEntityTickSerial + 1;
+    if (dsiAheadSerial != target)
+    {
+        dsiAheadSerial = target;
+        dsiAheadCursor = 0;
+    }
+    // The grouping the next updateEntities() will use, from this tick's count.
+    const int savedGroups = g_dsiNearMobGroups;
+    const int savedCount = g_dsiNearMobsCur;
+    g_dsiNearMobGroups = g_dsiNearMobsCur > DSI_MOB_NEAR_UPDATES_PER_TICK
+        ? (g_dsiNearMobsCur + DSI_MOB_NEAR_UPDATES_PER_TICK - 1) / DSI_MOB_NEAR_UPDATES_PER_TICK
+        : 1;
+    g_dsiNearMobsCur = 0;
+    bool done = true;
+    while (dsiAheadCursor < loadedEntityList.size())
+    {
+        if (PlatformCompat::getMonotonicMicros() >= deadlineUs)
+        {
+            done = false;
+            break;
+        }
+        Entity *entity = loadedEntityList[dsiAheadCursor++];
+        if (entity == nullptr || entity->isDead || entity->isPlayer() || entity->ridingEntity != nullptr ||
+            entity->riddenByEntity != nullptr || entity->dsiTickedAheadFor == target)
+            continue;
+        updateEntity(entity);
+        entity->dsiTickedAheadFor = target;
+    }
+    g_dsiNearMobsAhead += g_dsiNearMobsCur;
+    g_dsiNearMobsCur = savedCount;
+    g_dsiNearMobGroups = savedGroups;
+    return done;
+}
+#endif
+
+void World::updateEntity(Entity* entity)
+{
+    updateEntityWithOptionalForce(entity, true);
+}
+
+void World::updateEntityWithOptionalForce(Entity* entity, bool flag)
+{
+#if PLATFORM_ENTITY_CHUNK_RETENTION
+    if (flag)
+        ensureEntityChunkRetention(entity);
+#endif
+    int i = MathHelper::floor_double(entity->posX);
+    int j = MathHelper::floor_double(entity->posZ);
+#if PLATFORM_BOUNDED_PATHFIND
+    // Vanilla waits for a 32-block radius before ticking an entity. Bounded
+    // console caches use their platform-specific margin so entities near the
+    // streaming edge do not remain frozen waiting for a full 5x5 chunk area.
+    const int RANGE = PLATFORM_PLAYER_UPDATE_CHUNK_RANGE_BLOCKS;
+#else
+    const int RANGE = 32;
+#endif
+    
+    if (flag)
+    {
+        bool chunksExist;
+#if PLATFORM_CACHE_ENTITY_CHUNK_EXISTENCE
+        const int_t minChunkX = JavaArithmetic::intShr(JavaArithmetic::intSub(i, RANGE), 4);
+        const int_t minChunkZ = JavaArithmetic::intShr(JavaArithmetic::intSub(j, RANGE), 4);
+        const int_t maxChunkX = JavaArithmetic::intShr(JavaArithmetic::intAdd(i, RANGE), 4);
+        const int_t maxChunkZ = JavaArithmetic::intShr(JavaArithmetic::intAdd(j, RANGE), 4);
+        const std::uint32_t topologyVersion = chunkProvider->getChunkTopologyVersion();
+        if (!entity->getCachedChunkExistence(minChunkX, minChunkZ, maxChunkX, maxChunkZ, topologyVersion, chunksExist))
+        {
+            chunksExist = checkChunksExist(JavaArithmetic::intSub(i, RANGE), 0, JavaArithmetic::intSub(j, RANGE),
+                                           JavaArithmetic::intAdd(i, RANGE), WorldHeight::HEIGHT, JavaArithmetic::intAdd(j, RANGE));
+            entity->cacheChunkExistence(minChunkX, minChunkZ, maxChunkX, maxChunkZ, topologyVersion, chunksExist);
+        }
+#else
+        chunksExist = checkChunksExist(JavaArithmetic::intSub(i, RANGE), 0, JavaArithmetic::intSub(j, RANGE),
+                                       JavaArithmetic::intAdd(i, RANGE), WorldHeight::HEIGHT, JavaArithmetic::intAdd(j, RANGE));
+#endif
+        if (!chunksExist)
+        {
+            return;
+        }
+    }
+    
+#if PLATFORM_DSI
+    // The Ender Dragon flies far past the few chunks the DS draws, where the
+    // player loses it. Outside the visible chunk window (radius at least 1)
+    // it holds still -- drawn where it stopped (RenderGlobal) -- until the
+    // player comes near again.
+    if (flag && entity->dsiBossOutsideViewFreeze() && !playerEntities.empty())
+    {
+        const EntityPlayer *viewer = playerEntities[0];
+        int_t radius = PLATFORM_VISIBLE_CHUNK_DIAMETER / 2;
+        if (radius < 1)
+            radius = 1;
+        const int_t dcx = JavaArithmetic::intShr(i, 4) - JavaArithmetic::intShr(MathHelper::floor_double(viewer->posX), 4);
+        const int_t dcz = JavaArithmetic::intShr(j, 4) - JavaArithmetic::intShr(MathHelper::floor_double(viewer->posZ), 4);
+        if (dcx > radius || dcx < -radius || dcz > radius || dcz < -radius)
+        {
+            entity->lastTickPosX = entity->prevPosX = entity->posX;
+            entity->lastTickPosY = entity->prevPosY = entity->posY;
+            entity->lastTickPosZ = entity->prevPosZ = entity->posZ;
+            entity->prevRotationYaw = entity->rotationYaw;
+            entity->prevRotationPitch = entity->rotationPitch;
+            return;
+        }
+    }
+    // Kept for a mob whose update is skipped this tick (below): it has not
+    // moved, so its interpolation must not restart from where it stands.
+    const double dsiKeptLastX = entity->lastTickPosX, dsiKeptLastY = entity->lastTickPosY,
+        dsiKeptLastZ = entity->lastTickPosZ;
+    const float dsiKeptPrevYaw = entity->prevRotationYaw, dsiKeptPrevPitch = entity->prevRotationPitch;
+#endif
+    entity->lastTickPosX = entity->posX;
+    entity->lastTickPosY = entity->posY;
+    entity->lastTickPosZ = entity->posZ;
+    entity->prevRotationYaw = entity->rotationYaw;
+    entity->prevRotationPitch = entity->rotationPitch;
+
+    // The onUpdate() before/after motion bracket that lived here is retired:
+    // it stayed clean across every real-hardware run once moveFlying()'s own
+    // finer-grained checks pinpointed the corruption to its 3-line rescale
+    // block specifically (see Entity.cpp), so it stopped adding information
+    // while still costing a log write (a real SD-card cost, see the log-
+    // volume cleanup note on the moveEntity() check below) on every tick any
+    // entity is mid-corruption.
+    if (flag && entity->addedToChunk)
+    {
+        if (entity->ridingEntity != nullptr)
+        {
+            entity->updateRidden();
+        }
+        else
+        {
+#if PLATFORM_DSI
+            // Animals and monsters out of sight (farther than DSI_MOB_FAR_BLOCKS
+            // from the nearest player) run one tick in DSI_MOB_FAR_TICK_DIVISOR.
+            // The distance is worked out here, not through the mob's cached
+            // nearest player, which only refreshes when the mob itself ticks.
+            bool dsiSkipFar = false;
+            int dsiSpanNow = 1; // ticks this update stands for
+            if (DSI_MOB_FAR_TICK_DIVISOR > 1 && entity->riddenByEntity == nullptr &&
+                !playerEntities.empty() && entity->dsiThrottleableMob())
+            {
+                float nearestSq = -1.0f;
+                for (EntityPlayer *player : playerEntities)
+                {
+                    if (player == nullptr)
+                        continue;
+                    const float dx = (float)(player->posX - entity->posX);
+                    const float dz = (float)(player->posZ - entity->posZ);
+                    const float d2 = dx * dx + dz * dz;
+                    if (nearestSq < 0.0f || d2 < nearestSq)
+                        nearestSq = d2;
+                }
+                const std::uint32_t phase = static_cast<std::uint32_t>(worldInfo->getWorldTime()) +
+                    static_cast<std::uint32_t>(entity->entityId);
+                if (nearestSq > DSI_MOB_FREEZE_BLOCKS * DSI_MOB_FREEZE_BLOCKS)
+                {
+                    // Well out of sight: not updated at all until the player
+                    // comes back within range.
+                    dsiSkipFar = true;
+                }
+                else if (nearestSq > DSI_MOB_FAR_BLOCKS * DSI_MOB_FAR_BLOCKS)
+                {
+                    dsiSkipFar = (phase % static_cast<std::uint32_t>(DSI_MOB_FAR_TICK_DIVISOR)) != 0u;
+                    if (!dsiMobNeedsEveryTick(entity))
+                        dsiSpanNow = DSI_MOB_FAR_TICK_DIVISOR;
+                }
+                else
+                {
+                    ++g_dsiNearMobsCur;
+                    // Taking turns is fine for a mob walking about; a mob that
+                    // was hit (knockback), is airborne, in water or dying has to
+                    // run every tick or it falls and flies in slow motion --
+                    // "hits land slowly" with a crowd around. Those are few and
+                    // brief, so this costs next to nothing.
+                    if (g_dsiNearMobGroups > 1 && !dsiMobNeedsEveryTick(entity))
+                    {
+                        dsiSkipFar = (phase % static_cast<std::uint32_t>(g_dsiNearMobGroups)) != 0u;
+                        dsiSpanNow = g_dsiNearMobGroups;
+                    }
+                }
+            }
+            if (dsiSkipFar)
+            {
+                entity->dsiTickFireWhileSkipped();
+                entity->lastTickPosX = dsiKeptLastX;
+                entity->lastTickPosY = dsiKeptLastY;
+                entity->lastTickPosZ = dsiKeptLastZ;
+                entity->prevRotationYaw = dsiKeptPrevYaw;
+                entity->prevRotationPitch = dsiKeptPrevPitch;
+                if (entity->dsiSince < 255)
+                    ++entity->dsiSince;
+            }
+            if (!dsiSkipFar)
+            {
+                entity->dsiSpan = static_cast<std::uint8_t>(dsiSpanNow < 255 ? dsiSpanNow : 255);
+                entity->dsiSince = 0;
+                g_dsiMoveScale = dsiSpanNow;
+                entity->onUpdate();
+                g_dsiMoveScale = 1;
+                // A mob that spawned (or was left, when a tree or a block was
+                // placed on top of it as its chunk was decorated) inside solid
+                // blocks is lifted to the first free spot above it. Looked at
+                // once every 20 ticks per mob.
+                if (DSI_MOB_FAR_TICK_DIVISOR > 1 && entity->dsiThrottleableMob() &&
+                    JavaArithmetic::intAdd(entity->ticksExisted, entity->entityId) % 20 == 0 &&
+                    entity->isEntityInsideOpaqueBlock())
+                {
+                    for (int lift = 0; lift < 8; ++lift)
+                    {
+                        entity->setPosition(entity->posX, entity->posY + 1.0, entity->posZ);
+                        if (!entity->isEntityInsideOpaqueBlock())
+                            break;
+                    }
+                    entity->motionY = 0.0;
+                }
+            }
+#else
+            entity->onUpdate();
+#endif
+        }
+    }
+
+#if PLATFORM_DSI
+    // Same tests on the IEEE bits (exponent all ones = NaN or infinity): the
+    // library isnan/isinf/isfinite on doubles are soft-float compares here, ~18
+    // helper calls per entity update (ARM-emulated mob tick profile).
+    {
+        const auto nonFinite = [](double v) {
+            std::uint64_t bits;
+            std::memcpy(&bits, &v, sizeof bits);
+            return (bits & 0x7FF0000000000000ull) == 0x7FF0000000000000ull;
+        };
+        const auto nonFiniteF = [](float v) {
+            std::uint32_t bits;
+            std::memcpy(&bits, &v, sizeof bits);
+            return (bits & 0x7F800000u) == 0x7F800000u;
+        };
+        if (nonFinite(entity->posX))
+            entity->posX = entity->lastTickPosX;
+        if (nonFinite(entity->posY))
+            entity->posY = entity->lastTickPosY;
+        if (nonFinite(entity->posZ))
+            entity->posZ = entity->lastTickPosZ;
+        if (nonFiniteF(entity->rotationPitch))
+            entity->rotationPitch = entity->prevRotationPitch;
+        if (nonFiniteF(entity->rotationYaw))
+            entity->rotationYaw = entity->prevRotationYaw;
+        if (nonFinite(entity->motionX) || nonFinite(entity->motionY) || nonFinite(entity->motionZ))
+        {
+            entity->motionX = 0.0;
+            entity->motionY = 0.0;
+            entity->motionZ = 0.0;
+        }
+        const AxisAlignedBB *box = entity->boundingBox;
+        if (nonFinite(box->minX) || nonFinite(box->maxX) || nonFinite(box->minY) ||
+            nonFinite(box->maxY) || nonFinite(box->minZ) || nonFinite(box->maxZ))
+            entity->setPosition(entity->posX, entity->posY, entity->posZ);
+    }
+    // floor(p / 16) == floor(p) >> 4 for every double: no soft multiply.
+    int k = JavaArithmetic::intShr(MathHelper::floor_double(entity->posX), 4);
+    int l = JavaArithmetic::intShr(MathHelper::floor_double(entity->posY), 4);
+    int i1 = JavaArithmetic::intShr(MathHelper::floor_double(entity->posZ), 4);
+#else
+    if (std::isnan(entity->posX) || std::isinf(entity->posX))
+    {
+        entity->posX = entity->lastTickPosX;
+    }
+    
+    if (std::isnan(entity->posY) || std::isinf(entity->posY))
+    {
+        entity->posY = entity->lastTickPosY;
+    }
+    
+    if (std::isnan(entity->posZ) || std::isinf(entity->posZ))
+    {
+        entity->posZ = entity->lastTickPosZ;
+    }
+    
+    if (std::isnan(entity->rotationPitch) || std::isinf(entity->rotationPitch))
+    {
+        entity->rotationPitch = entity->prevRotationPitch;
+    }
+    
+    if (std::isnan(entity->rotationYaw) || std::isinf(entity->rotationYaw))
+    {
+        entity->rotationYaw = entity->prevRotationYaw;
+    }
+#if PLATFORM_DSI
+    // Silent safety net, kept after the fall-through/freeze investigation
+    // found and fixed its real root cause (src/java/fdlibm/fdlibm.h's
+    // endianness auto-detection never recognized ARM, so sqrt/trig routines
+    // read the wrong half of every double -- see Entity::moveFlying()).
+    // Confirmed fixed by a full real-hardware session with zero corruption
+    // logged afterwards. These two repairs are just isfinite() checks --
+    // effectively free -- so they stay as cheap insurance against a NaN
+    // motion/boundingBox ever reappearing from an unrelated cause, rather
+    // than reopening the permanent-freeze failure mode for no real
+    // performance gain.
+    if (!std::isfinite(entity->motionX) || !std::isfinite(entity->motionY) || !std::isfinite(entity->motionZ))
+    {
+        entity->motionX = 0.0;
+        entity->motionY = 0.0;
+        entity->motionZ = 0.0;
+    }
+    if (!std::isfinite(entity->boundingBox->minX) || !std::isfinite(entity->boundingBox->maxX) ||
+        !std::isfinite(entity->boundingBox->minY) || !std::isfinite(entity->boundingBox->maxY) ||
+        !std::isfinite(entity->boundingBox->minZ) || !std::isfinite(entity->boundingBox->maxZ))
+    {
+        entity->setPosition(entity->posX, entity->posY, entity->posZ);
+    }
+#endif
+
+    int k = MathHelper::floor_double(entity->posX * 0.0625);
+    int l = MathHelper::floor_double(entity->posY * 0.0625);
+    int i1 = MathHelper::floor_double(entity->posZ * 0.0625);
+#endif
+#if PLATFORM_ENTITY_CHUNK_RETENTION
+    if (flag && entity->getChunkRetentionRadius() >= 0)
+    {
+        ensureEntityChunkRetention(entity);
+        prefetchEntityChunkRetention(entity);
+    }
+#endif
+    
+    if (!entity->addedToChunk || entity->chunkCoordX != k || entity->chunkCoordY != l || entity->chunkCoordZ != i1)
+    {
+        if (entity->addedToChunk)
+        {
+            Chunk *oldChunk = getChunkIfExists(entity->chunkCoordX, entity->chunkCoordZ);
+            if (oldChunk != nullptr)
+                oldChunk->removeEntityAtIndex(entity, entity->chunkCoordY);
+        }
+
+        Chunk *newChunk = getChunkIfExists(k, i1);
+        if (newChunk != nullptr)
+        {
+            entity->addedToChunk = true;
+            newChunk->addEntity(entity);
+        }
+        else
+        {
+            entity->addedToChunk = false;
+        }
+    }
+    
+    if (flag && entity->addedToChunk && entity->riddenByEntity != nullptr)
+    {
+        if (entity->riddenByEntity->isDead || entity->riddenByEntity->ridingEntity != entity)
+        {
+            entity->riddenByEntity->ridingEntity = nullptr;
+            entity->riddenByEntity = nullptr;
+        }
+        else
+        {
+            updateEntity(entity->riddenByEntity);
+        }
+    }
+}
+
+bool World::checkIfAABBIsClear(AxisAlignedBB* aabb)
+{
+    const auto& list = getEntitiesWithinAABBExcludingEntity(nullptr, aabb);
+    
+    for (size_t i = 0; i < list.size(); i++)
+    {
+        Entity* entity = list[i];
+        if (!entity->isDead && entity->preventEntitySpawning)
+        {
+            return false;
+        }
+    }
+    
+    return true;
+}
+
+bool World::getIsAnyLiquid(AxisAlignedBB* aabb)
+{
+    int minX = MathHelper::floor_double(aabb->minX);
+    int maxX = MathHelper::floor_double(aabb->maxX + 1.0);
+    int minY = MathHelper::floor_double(aabb->minY);
+    int maxY = MathHelper::floor_double(aabb->maxY + 1.0);
+    int minZ = MathHelper::floor_double(aabb->minZ);
+    int maxZ = MathHelper::floor_double(aabb->maxZ + 1.0);
+    
+    if (aabb->minX < 0.0)
+    {
+        minX--;
+    }
+    if (aabb->minY < 0.0)
+    {
+        minY--;
+    }
+    if (aabb->minZ < 0.0)
+    {
+        minZ--;
+    }
+    
+    for (int x = minX; x < maxX; x++)
+    {
+        for (int y = minY; y < maxY; y++)
+        {
+            for (int z = minZ; z < maxZ; z++)
+            {
+                Block* block = Block::blocksList[getBlockId(x, y, z)];
+                if (block != nullptr && block->blockMaterial->getIsLiquid())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    
+    return false;
+}
+
+bool World::isBoundingBoxBurning(AxisAlignedBB* aabb)
+{
+    int minX = MathHelper::floor_double(aabb->minX);
+    int maxX = MathHelper::floor_double(aabb->maxX + 1.0);
+    int minY = MathHelper::floor_double(aabb->minY);
+    int maxY = MathHelper::floor_double(aabb->maxY + 1.0);
+    int minZ = MathHelper::floor_double(aabb->minZ);
+    int maxZ = MathHelper::floor_double(aabb->maxZ + 1.0);
+    
+    if (checkChunksExist(minX, minY, minZ, maxX, maxY, maxZ))
+    {
+        for (int x = minX; x < maxX; x++)
+        {
+            for (int y = minY; y < maxY; y++)
+            {
+                for (int z = minZ; z < maxZ; z++)
+                {
+                    int blockId = getBlockId(x, y, z);
+                    if (blockId == Block::fire->blockID || 
+                        blockId == Block::lavaMoving->blockID || 
+                        blockId == Block::lavaStill->blockID)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    
+    return false;
+}
+
+bool World::handleMaterialAcceleration(AxisAlignedBB* aabb, Material* material, Entity* entity)
+{
+    int minX = MathHelper::floor_double(aabb->minX);
+    int maxX = MathHelper::floor_double(aabb->maxX + 1.0);
+    int minY = MathHelper::floor_double(aabb->minY);
+    int maxY = MathHelper::floor_double(aabb->maxY + 1.0);
+    int minZ = MathHelper::floor_double(aabb->minZ);
+    int maxZ = MathHelper::floor_double(aabb->maxZ + 1.0);
+    return handleMaterialAccelerationBlocks(minX, minY, minZ, maxX, maxY, maxZ, material, entity);
+}
+
+#if PLATFORM_DSI
+namespace
+{
+// False only when sure: every chunk the box [min, max) touches is resident
+// (getChunk returns it) and no block of it is made of `material`. Absent and
+// empty sections are skipped whole. The entity water/lava tests scan their
+// whole bounding box every tick -- for the Ender Dragon (16 x 8 x 16, plus
+// its parts) ~2000 block reads each, most of an ARM-emulated dragon tick,
+// nearly all of them in empty sky sections.
+// Out of line: its two callers are in the DSi's ITCM list (itcm_hot.txt),
+// which has no room for this loop.
+template <class GetChunk>
+__attribute__((noinline)) bool dsiBoxMayHaveMaterial(int minX, int minY, int minZ, int maxX, int maxY, int maxZ, Material *material,
+	GetChunk getChunk)
+{
+	if (minY < 0)
+		minY = 0;
+	if (maxY > WorldHeight::HEIGHT)
+		maxY = WorldHeight::HEIGHT;
+	if (minX >= maxX || minY >= maxY || minZ >= maxZ)
+		return false;
+	for (int cx = minX >> 4; cx <= (maxX - 1) >> 4; ++cx)
+	{
+		for (int cz = minZ >> 4; cz <= (maxZ - 1) >> 4; ++cz)
+		{
+			Chunk *chunk = getChunk(cx, cz);
+			if (chunk == nullptr)
+				return true; // not resident: let the exact loop decide
+			const int x0 = std::max(minX, cx << 4) & 15, x1 = ((std::min(maxX, (cx << 4) + 16) - 1) & 15) + 1;
+			const int z0 = std::max(minZ, cz << 4) & 15, z1 = ((std::min(maxZ, (cz << 4) + 16) - 1) & 15) + 1;
+			for (int sy = minY >> 4; sy <= (maxY - 1) >> 4; ++sy)
+			{
+				const ExtendedBlockStorage *section = chunk->sectionAt(sy);
+				if (section == nullptr || section->getIsEmpty())
+					continue;
+				const int y0 = std::max(minY, sy << 4) & 15, y1 = ((std::min(maxY, (sy << 4) + 16) - 1) & 15) + 1;
+				for (int lx = x0; lx < x1; ++lx)
+					for (int ly = y0; ly < y1; ++ly)
+						for (int lz = z0; lz < z1; ++lz)
+						{
+							const Block *block = Block::blocksList[section->getExtBlockID(lx, ly, lz)];
+							if (block != nullptr && block->blockMaterial == material)
+								return true;
+						}
+			}
+		}
+	}
+	return false;
+}
+}
+#endif
+
+bool World::handleMaterialAccelerationBlocks(int minX, int minY, int minZ, int maxX, int maxY, int maxZ, Material* material, Entity* entity)
+{
+    if (!checkChunksExist(minX, minY, minZ, maxX, maxY, maxZ))
+    {
+        return false;
+    }
+    
+#if PLATFORM_DSI
+    // Nothing of that material in the box: no block adds velocity and the
+    // vector stays zero -- the loop below would end the same way.
+    // The same conditions as getBlockId()'s chunk fast path.
+    if (!chunkLocalDecoration.isActive() &&
+#if PLATFORM_POPULATION_BLOCK_WRITER
+        !populationRegionAccessor.isActive() &&
+#endif
+        !populationFastPathActive &&
+        !dsiBoxMayHaveMaterial(minX, minY, minZ, maxX, maxY, maxZ, material, [this](int cx, int cz) {
+            Chunk *chunk = dsiCachedChunk(this, chunkProvider, dsiDirectProvider, dsiDirectProviderOf, cx, cz);
+            if (chunk == nullptr && chunkProvider != nullptr && chunkProvider->chunkExists(cx, cz))
+                chunk = chunkProvider->provideChunk(cx, cz); // the chunk getBlockId() reads
+            return chunk;
+        }))
+        return false;
+#endif
+    bool flag = false;
+    Vec3D* vec3d = Vec3D::createVector(0.0, 0.0, 0.0);
+    
+    for (int x = minX; x < maxX; x++)
+    {
+        for (int y = minY; y < maxY; y++)
+        {
+            for (int z = minZ; z < maxZ; z++)
+            {
+                Block* block = Block::blocksList[getBlockId(x, y, z)];
+                if (block == nullptr || block->blockMaterial != material)
+                {
+                    continue;
+                }
+                
+                // Compare the fluid surface where it is produced, in float.
+                //
+                // Both operands of the subtraction are already float, so the
+                // value is identical either way; storing it in a double only
+                // widened it (__extendsfdf2), widened the int bound
+                // (__floatsidf) and ran the comparison in software (__gedf2).
+                // Y is a block height, so both sides stay exactly representable
+                // and the test resolves the same way it did in double. This runs
+                // once per cell of the entity's bounding volume, per entity, per
+                // tick: three EE soft-float calls per cell become none.
+                const float fluidSurface = (float)(y + 1) - BlockFluid::getPercentAir(getBlockMetadata(x, y, z));
+                if ((float)maxY >= fluidSurface)
+                {
+                    flag = true;
+                    block->velocityToAddToEntity(this, x, y, z, entity, vec3d);
+                }
+            }
+        }
+    }
+    
+    if (vec3d->lengthVector() > 0.0)
+    {
+        vec3d = vec3d->normalize();
+        double d = 0.014;
+        entity->motionX += vec3d->xCoord * d;
+        entity->motionY += vec3d->yCoord * d;
+        entity->motionZ += vec3d->zCoord * d;
+    }
+    
+    return flag;
+}
+
+bool World::isMaterialInBB(AxisAlignedBB* aabb, Material* material)
+{
+    int minX = MathHelper::floor_double(aabb->minX);
+    int maxX = MathHelper::floor_double(aabb->maxX + 1.0);
+    int minY = MathHelper::floor_double(aabb->minY);
+    int maxY = MathHelper::floor_double(aabb->maxY + 1.0);
+    int minZ = MathHelper::floor_double(aabb->minZ);
+    int maxZ = MathHelper::floor_double(aabb->maxZ + 1.0);
+    return isMaterialInBlocks(minX, minY, minZ, maxX, maxY, maxZ, material);
+}
+
+bool World::isMaterialInBlocks(int minX, int minY, int minZ, int maxX, int maxY, int maxZ, Material* material)
+{
+#if PLATFORM_DSI
+    // The same conditions as getBlockId()'s chunk fast path.
+    if (!chunkLocalDecoration.isActive() &&
+#if PLATFORM_POPULATION_BLOCK_WRITER
+        !populationRegionAccessor.isActive() &&
+#endif
+        !populationFastPathActive &&
+        !dsiBoxMayHaveMaterial(minX, minY, minZ, maxX, maxY, maxZ, material, [this](int cx, int cz) {
+            Chunk *chunk = dsiCachedChunk(this, chunkProvider, dsiDirectProvider, dsiDirectProviderOf, cx, cz);
+            if (chunk == nullptr && chunkProvider != nullptr && chunkProvider->chunkExists(cx, cz))
+                chunk = chunkProvider->provideChunk(cx, cz); // the chunk getBlockId() reads
+            return chunk;
+        }))
+        return false;
+#endif
+    for (int x = minX; x < maxX; x++)
+    {
+        for (int y = minY; y < maxY; y++)
+        {
+            for (int z = minZ; z < maxZ; z++)
+            {
+                Block* block = Block::blocksList[getBlockId(x, y, z)];
+                if (block != nullptr && block->blockMaterial == material)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    
+    return false;
+}
+
+bool World::isAABBInMaterial(AxisAlignedBB* aabb, Material* material)
+{
+    int minX = MathHelper::floor_double(aabb->minX);
+    int maxX = MathHelper::floor_double(aabb->maxX + 1.0);
+    int minY = MathHelper::floor_double(aabb->minY);
+    int maxY = MathHelper::floor_double(aabb->maxY + 1.0);
+    int minZ = MathHelper::floor_double(aabb->minZ);
+    int maxZ = MathHelper::floor_double(aabb->maxZ + 1.0);
+    
+    for (int x = minX; x < maxX; x++)
+    {
+        for (int y = minY; y < maxY; y++)
+        {
+            for (int z = minZ; z < maxZ; z++)
+            {
+                Block* block = Block::blocksList[getBlockId(x, y, z)];
+                if (block == nullptr || block->blockMaterial != material)
+                {
+                    continue;
+                }
+                
+                int metadata = getBlockMetadata(x, y, z);
+                double d = y + 1;
+                if (metadata < 8)
+                {
+                    d = (double)(y + 1) - (double)metadata / 8.0;
+                }
+                
+                if (d >= aabb->minY)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    
+    return false;
+}
+
+Explosion *World::createExplosion(Entity* entity, double x, double y, double z, float strength)
+{
+    return newExplosion(entity, x, y, z, strength, false);
+}
+
+Explosion *World::newExplosion(Entity* entity, double x, double y, double z, float strength, bool isFlaming)
+{
+    Explosion *explosion = new Explosion(this, entity, x, y, z, strength);
+    explosion->isFlaming = isFlaming;
+    explosion->doExplosionA();
+    explosion->doExplosionB(true);
+    return explosion;
+}
+
+float World::getBlockDensity(Vec3D* vec, AxisAlignedBB* aabb) // func_675_a
+{
+#if PLATFORM_FLOAT_EXPLOSION_MATH
+    // Rebase the sampling box around the explosion origin before narrowing.
+    // Entity AABBs are only a few blocks wide, so the hot interpolation stays
+    // precise even when the world coordinates themselves are large.
+    const float densityMinX = static_cast<float>(aabb->minX - vec->xCoord);
+    const float densityMinY = static_cast<float>(aabb->minY - vec->yCoord);
+    const float densityMinZ = static_cast<float>(aabb->minZ - vec->zCoord);
+    const float densityWidth = static_cast<float>(aabb->maxX - aabb->minX);
+    const float densityHeight = static_cast<float>(aabb->maxY - aabb->minY);
+    const float densityDepth = static_cast<float>(aabb->maxZ - aabb->minZ);
+    // One ray per half block of the box, per axis -- for a mob a few dozen.
+    // The Ender Dragon's 16x8x16 box made that 18,513 rays (plus its 6-8
+    // block parts), a 9 s freeze on the DSi when an Ender Crystal blew up
+    // next to it (log c600b91c, stall in rayTraceBlocks). An axis longer than
+    // 3 blocks samples 5 points (0, 1/4, ... 1) instead: the same visible
+    // fraction for anything in the open, ~30x fewer rays for the dragon,
+    // and every ordinary mob (and the 4-block Ghast) is untouched.
+    auto densityStep = [](float extent) {
+        const float step = 1.0f / (extent * 2.0f + 1.0f);
+        return extent > 3.0f && step < 0.25f ? 0.25f : step;
+    };
+    const float densityStepX = densityStep(densityWidth);
+    const float densityStepY = densityStep(densityHeight);
+    const float densityStepZ = densityStep(densityDepth);
+
+    int visible = 0;
+    int total = 0;
+
+    for (float f = 0.0f; f <= 1.0f; f += densityStepX)
+    {
+        for (float f1 = 0.0f; f1 <= 1.0f; f1 += densityStepY)
+        {
+            for (float f2 = 0.0f; f2 <= 1.0f; f2 += densityStepZ)
+            {
+                const float sampleOffsetX = densityMinX + densityWidth * f;
+                const float sampleOffsetY = densityMinY + densityHeight * f1;
+                const float sampleOffsetZ = densityMinZ + densityDepth * f2;
+                Vec3D *sample = Vec3D::createVector(
+                    vec->xCoord + static_cast<double>(sampleOffsetX),
+                    vec->yCoord + static_cast<double>(sampleOffsetY),
+                    vec->zCoord + static_cast<double>(sampleOffsetZ));
+
+                MovingObjectPosition* mopDensity = rayTraceBlocks(sample, vec);
+                if (mopDensity == nullptr)
+                    visible++;
+                delete mopDensity;
+                total++;
+            }
+        }
+    }
+
+    return static_cast<float>(visible) / static_cast<float>(total);
+#else
+    // See the float branch: at most 5 samples along an axis longer than 3 blocks.
+    auto densityStep = [](double extent) {
+        const double step = 1.0 / (extent * 2.0 + 1.0);
+        return extent > 3.0 && step < 0.25 ? 0.25 : step;
+    };
+    double d = densityStep(aabb->maxX - aabb->minX);
+    double d1 = densityStep(aabb->maxY - aabb->minY);
+    double d2 = densityStep(aabb->maxZ - aabb->minZ);
+    
+    int visible = 0;
+    int total = 0;
+    
+    for (float f = 0.0f; f <= 1.0f; f = (float)((double)f + d))
+    {
+        for (float f1 = 0.0f; f1 <= 1.0f; f1 = (float)((double)f1 + d1))
+        {
+            for (float f2 = 0.0f; f2 <= 1.0f; f2 = (float)((double)f2 + d2))
+            {
+                double d3 = aabb->minX + (aabb->maxX - aabb->minX) * (double)f;
+                double d4 = aabb->minY + (aabb->maxY - aabb->minY) * (double)f1;
+                double d5 = aabb->minZ + (aabb->maxZ - aabb->minZ) * (double)f2;
+                
+                MovingObjectPosition* mopDensity = rayTraceBlocks(Vec3D::createVector(d3, d4, d5), vec);
+                if (mopDensity == nullptr)
+                    visible++;
+                delete mopDensity;
+                total++;
+            }
+        }
+    }
+    
+    return (float)visible / (float)total;
+#endif
+}
+
+void World::onBlockHit(EntityPlayer* player, int x, int y, int z, int side)
+{
+    if (side == 0) y--;
+    if (side == 1) y++;
+    if (side == 2) z--;
+    if (side == 3) z++;
+    if (side == 4) x--;
+    if (side == 5) x++;
+    
+    if (getBlockId(x, y, z) == Block::fire->blockID)
+    {
+        playAuxSFXAtEntity(player, 1004, x, y, z, 0);
+        setBlockWithNotify(x, y, z, 0);
+    }
+}
+
+Entity* World::findEntityByClass(const std::type_info& classType)
+{
+    return nullptr;
+}
+
+std::string World::getLoadedEntityStats()
+{
+    return "All: " + std::to_string(loadedEntityList.size());
+}
+
+std::string World::getChunkProviderStats()
+{
+    return chunkProvider->makeString();
+}
+
+#if PLATFORM_DSI
+void World::formatMemDiag(char *out, std::size_t size) const
+{
+    char providerDiag[300] = "";
+    if (const ChunkProvider *provider = dynamic_cast<const ChunkProvider *>(chunkProvider))
+        provider->formatMemDiag(providerDiag, sizeof(providerDiag));
+    const WorldChunkManager *biomes = worldProvider != nullptr ? worldProvider->worldChunkMgr : nullptr;
+    extern unsigned g_dsiLiveStructureStarts, g_dsiLiveStructurePieces;
+    std::snprintf(out, size, "%s lighting=%u scheduledTicks=%u loadedEntities=%u unloadEntities=%u tileEntities=%u biomeBlocks=%u regions=%u starts=%u pieces=%u", providerDiag,
+        (unsigned)lightingToUpdate.size(), (unsigned)scheduledTickSet.size(), (unsigned)loadedEntityList.size(),
+        (unsigned)unloadedEntityList.size(), (unsigned)loadedTileEntityList.size(),
+        biomes != nullptr ? (unsigned)biomes->biomeCacheBlockCount() : 0u, (unsigned)RegionFileCache::openCount(),
+        g_dsiLiveStructureStarts, g_dsiLiveStructurePieces);
+}
+#endif
+
+int_t World::getLoadedChunkCount() const
+{
+    return chunkProvider != nullptr ? chunkProvider->getLoadedChunkCount() : -1;
+}
+
+jstring World::getDebugLoadedEntities() const
+{
+    return jstring("All: ") + jstring(std::to_string(loadedEntityList.size()));
+}
+
+jstring World::getProviderName() const
+{
+    return chunkProvider != nullptr ? chunkProvider->makeString() : jstring();
+}
+
+void World::addTileEntity(const std::vector<TileEntity *> &tileEntities)
+{
+    addLoadedTileEntities(tileEntities);
+}
+
+TileEntity* World::getBlockTileEntity(int x, int y, int z)
+{
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000 || y < 0 || y >= WorldHeight::HEIGHT)
+        return nullptr;
+    Chunk *chunk = getChunkIfExists(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+    if (chunk != nullptr)
+    {
+        return chunk->getChunkBlockTileEntity(x & 0xf, y, z & 0xf);
+    }
+    
+    return nullptr;
+}
+
+void World::setBlockTileEntity(int x, int y, int z, TileEntity* tileEntity)
+{
+    if (tileEntity == nullptr || x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000 || y < 0 || y >= WorldHeight::HEIGHT)
+        return;
+    if (!tileEntity->isInvalid())
+    {
+        if (updatingTileEntities)
+        {
+            tileEntity->xCoord = x;
+            tileEntity->yCoord = y;
+            tileEntity->zCoord = z;
+            pushUniqueTileEntity(tileEntitiesToAdd, tileEntity);
+        }
+        else
+        {
+            pushUniqueTileEntity(loadedTileEntityList, tileEntity);
+            Chunk* chunk = getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+            if (chunk != nullptr)
+            {
+                chunk->setChunkBlockTileEntity(x & 0xf, y, z & 0xf, tileEntity);
+            }
+        }
+    }
+}
+
+TileEntity *World::getPendingTileEntity(int_t x, int_t y, int_t z)
+{
+    // While updateEntities() is running, setBlockTileEntity() only queues the
+    // tile entity here -- the chunk map is not touched until the pass ends. Java
+    // let Chunk::getChunkBlockTileEntity return null through that window and the
+    // orphan it had just built was collected. In C++ that orphan leaks on every
+    // call and, worse, the null makes TileEntityFurnace::canInteractWith fail,
+    // which closes the player's furnace GUI mid-smelt. Chunk asks here instead.
+    for (TileEntity *tileEntity : tileEntitiesToAdd)
+    {
+        if (tileEntity != nullptr && !tileEntity->isInvalid() &&
+            tileEntity->xCoord == x && tileEntity->yCoord == y && tileEntity->zCoord == z)
+            return tileEntity;
+    }
+    return nullptr;
+}
+
+void World::markTileEntityChunkModified(int_t x, int_t y, int_t z, TileEntity *tileentity)
+{
+    if (blockExists(x, y, z))
+    {
+        Chunk *chunk = getChunkFromBlockCoords(x, z);
+        chunk->setChunkModified();
+#if PLATFORM_SAVE_RUNTIME_CHUNK_EDITS_ON_UNLOAD
+        if (!isPopulationFastPathChunk(chunk))
+            chunk->markRuntimeSaveRequired();
+#endif
+    }
+
+    // Vanilla also tells every IWorldAccess here, but its
+    // RenderGlobal::doNothingWithTileEntity() is an empty method. Ours scrubs
+    // the tile entity out of the render lists (it is the removal hook, see
+    // notifyTileEntityRenderersRemoved), and this path fires on every
+    // inventory change through TileEntity::onInventoryChanged(): calling it
+    // here unregistered a chest from rendering each time it was used, until
+    // something else happened to rebuild the chunk mesh.
+    (void)tileentity;
+}
+
+void World::updateTileEntityChunkAndDoNothing(int_t x, int_t y, int_t z, TileEntity *tileEntity)
+{
+    markTileEntityChunkModified(x, y, z, tileEntity);
+}
+
+void World::removeBlockTileEntity(int x, int y, int z)
+{
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000 || y < 0 || y >= WorldHeight::HEIGHT)
+        return;
+    TileEntity* tileEntity = getBlockTileEntity(x, y, z);
+    
+    if (tileEntity != nullptr)
+        notifyTileEntityRenderersRemoved(tileEntity);
+
+    if (tileEntity != nullptr && updatingTileEntities)
+    {
+        tileEntity->invalidate();
+    }
+    else
+    {
+        if (tileEntity != nullptr)
+        {
+            // Close before freeing, not after: the container is what still holds
+            // this pointer, and its next isUsableByPlayer() would run through a
+            // freed vtable.
+            closeContainersUsing(tileEntity);
+            loadedTileEntityList.erase(std::remove(loadedTileEntityList.begin(), loadedTileEntityList.end(), tileEntity), loadedTileEntityList.end());
+            tileEntitiesToAdd.erase(std::remove(tileEntitiesToAdd.begin(), tileEntitiesToAdd.end(), tileEntity), tileEntitiesToAdd.end());
+        }
+
+        Chunk* chunk = getChunkFromChunkCoords(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4));
+        if (chunk != nullptr)
+        {
+            chunk->removeChunkBlockTileEntity(x & 0xf, y, z & 0xf);
+        }
+
+        // Chunk only removes its non-owning index entry: some callers (notably
+        // updateEntities) already own the final delete.  This direct World API is
+        // the owning removal path, so release the allocation after every world,
+        // renderer and chunk reference has been scrubbed.
+        delete tileEntity;
+    }
+}
+
+void World::markTileEntityForDespawn(TileEntity *tileEntity)
+{
+    pushUniqueTileEntity(tileEntitiesToRemove, tileEntity);
+}
+
+bool World::isBlockOpaqueCube(int x, int y, int z)
+{
+    Block* block = Block::blocksList[getBlockId(x, y, z)];
+    if (block == nullptr)
+    {
+        return false;
+    }
+    
+    return block->isOpaqueCube();
+}
+
+bool World::isBlockNormalCube(int x, int y, int z)
+{
+    Block* block = Block::blocksList[getBlockId(x, y, z)];
+    if (block == nullptr)
+    {
+        return false;
+    }
+    
+    return block->blockMaterial->getIsTranslucent() && block->renderAsNormalBlock();
+}
+
+bool World::isBlockNormalCubeDefault(int_t x, int_t y, int_t z, bool defaultValue)
+{
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000)
+        return defaultValue;
+
+    if (chunkLocalDecoration.isActive())
+    {
+        if (!chunkLocalDecoration.contains(x, z))
+            return defaultValue;
+        const int_t localId = chunkLocalDecoration.getBlockId(x, y, z);
+        Block *localBlock = localId > 0 && localId < Block::BLOCK_REGISTRY_SIZE ? Block::blocksList[localId] : nullptr;
+        return localBlock != nullptr && localBlock->blockMaterial->isOpaque() && localBlock->renderAsNormalBlock();
+    }
+
+    Chunk *chunk = chunkProvider != nullptr ? chunkProvider->provideChunk(JavaArithmetic::intShr(x, 4), JavaArithmetic::intShr(z, 4)) : nullptr;
+    if (chunk == nullptr || chunk->isEmptyChunk())
+        return defaultValue;
+
+    const int_t blockId = getBlockId(x, y, z);
+    Block *block = blockId >= 0 && blockId < Block::BLOCK_REGISTRY_SIZE ? Block::blocksList[blockId] : nullptr;
+    return block != nullptr && block->blockMaterial->isOpaque() && block->renderAsNormalBlock();
+}
+
+
+void World::saveWorldIndirectly(IProgressUpdate* progressUpdate)
+{
+    saveWorld(true, progressUpdate);
+    ThreadedFileIOBase::threadedIOInstance.waitForFinish();
+}
+
+bool World::updatingLighting()
+{
+    if (lightingUpdatesCounter >= 50)
+        return false;
+
+    lightingUpdatesCounter++;
+
+    try
+    {
+        // Do a bounded amount of light propagation per rendered frame.  This
+        // queue is fed heavily when chunks arrive; draining vanilla's 500 jobs
+        // at once is a visible CPU stall on the low-console profiles even
+        // though generation itself has already been throttled.
+        int count = PLATFORM_LIGHTING_UPDATES_PER_FRAME;
+
+        // A short queue is interactive work -- a placed torch, a dug block --
+        // not chunk streaming, which arrives thousands of jobs at a time. Let
+        // it finish this frame so the section is dirtied once, with its final
+        // light, instead of once per frame of propagation.
+        const bool interactiveBurst = PLATFORM_LIGHTING_INTERACTIVE_BURST > 0 &&
+            (int)lightingToUpdate.size() <= PLATFORM_LIGHTING_INTERACTIVE_QUEUE_MAX;
+        if (interactiveBurst && count < PLATFORM_LIGHTING_INTERACTIVE_BURST)
+            count = PLATFORM_LIGHTING_INTERACTIVE_BURST;
+
+        // Wall-clock ceiling on top of that count.  One job here is a flood fill
+        // over a box, so the count alone bounds the number of jobs but not the
+        // frame; see PLATFORM_LIGHTING_BUDGET_US.  Read once, and only when the
+        // budget is enabled, so the profiles that leave it at 0 keep the
+        // original loop.
+        const uint64_t budgetStartUs = PLATFORM_LIGHTING_BUDGET_US > 0
+            ? PlatformCompat::getMonotonicMicros()
+            : 0;
+        // Clamped to the shared streaming allowance of this frame; the
+        // interactive burst below ignores it the same way it ignores the
+        // per-call ceiling.
+#if PLATFORM_DSI
+        // From the vblank slack: as long as it has left (dsiUpdatingLightingWithin()).
+        const uint64_t budgetUs = dsiLightingBudgetOverrideUs > 0
+            ? (uint64_t)dsiLightingBudgetOverrideUs
+            : (PLATFORM_LIGHTING_BUDGET_US > 0
+                ? (uint64_t)PlatformStreamingFrameBudget::clampUs((long_t)PLATFORM_LIGHTING_BUDGET_US)
+                : 0);
+#else
+        const uint64_t budgetUs = PLATFORM_LIGHTING_BUDGET_US > 0
+            ? (uint64_t)PlatformStreamingFrameBudget::clampUs((long_t)PLATFORM_LIGHTING_BUDGET_US)
+            : 0;
+#endif
+        PlatformStreamingFrameBudgetScope frameBudgetScope;
+
+        // One render mark per touched section, issued when the accumulator
+        // below is flushed. A chunk-streaming lighting flood can queue
+        // thousands of jobs at once but this call only ever drains `count`
+        // of them, so draining one flood takes many consecutive calls (one
+        // per rendered frame). Flushing every single call re-marks -- and on
+        // a platform with no partial/incremental re-tessellation, fully
+        // rebuilds -- the same already-built section once per frame for as
+        // long as the flood keeps touching it. PLATFORM_LIGHTING_DIRTY_
+        // FLUSH_INTERVAL_FRAMES batches up to that many consecutive calls
+        // into one flush instead (see its own comment, DsiWorldTuning.h, for
+        // the real-hardware evidence this was sized against), bounding the
+        // extra visual staleness to that many frames while cutting the
+        // number of separate rebuild cycles by roughly the same factor.
+        // Defaults to 1 (flush every call, unchanged behavior) anywhere this
+        // isn't explicitly overridden.
+        //
+        // Interactive edits (a placed torch, a dug block) are unaffected:
+        // PLATFORM_LIGHTING_INTERACTIVE_BURST already drains a short queue
+        // to completion within this same call, which always takes the
+        // "queue emptied" exit below and flushes immediately regardless of
+        // this window.
+        if (!lightingDirtyRegions.isActive())
+        {
+            lightingDirtyRegions.begin();
+            lightingDirtyFlushCountdown = PLATFORM_LIGHTING_DIRTY_FLUSH_INTERVAL_FRAMES;
+        }
+
+#if PLATFORM_DSI
+        // Runs the block-light fill in progress, and (startNoted) the fills of
+        // the cells noted since, until the lighting budget of this call is
+        // spent. True: there is more to do in the next call.
+        const std::uint64_t dsiLightDeadlineUs = PLATFORM_LIGHTING_BUDGET_US > 0 ? budgetStartUs + budgetUs : 0;
+        auto dsiAdvanceBlockLight = [&](bool startNoted) -> bool
+        {
+            for (;;)
+            {
+                if (dsiLightFill.active && !dsiRunLightFill(dsiLightDeadlineUs))
+                    return true;
+                if (!startNoted || dsiLightBatchCells.empty())
+                    return false;
+                dsiStartLightFill();
+            }
+        };
+#endif
+        while (lightingToUpdate.size() > 0)
+        {
+#if PLATFORM_DSI
+            // A fill left waiting by the last call goes on first.
+            if (dsiLightFill.active && dsiAdvanceBlockLight(false))
+            {
+                lightingUpdatesCounter--;
+                if (--lightingDirtyFlushCountdown <= 0)
+                {
+                    markingFromLighting = true;
+                    lightingDirtyRegions.end(this);
+                    markingFromLighting = false;
+                }
+                return true;
+            }
+#endif
+            if (--count <= 0)
+            {
+                lightingUpdatesCounter--;
+                if (--lightingDirtyFlushCountdown <= 0)
+                {
+                    markingFromLighting = true;
+                    lightingDirtyRegions.end(this);
+                    markingFromLighting = false;
+                }
+                return true;
+            }
+
+            MetadataChunkBlock metadataChunkBlock = lightingToUpdate.back();
+            lightingToUpdate.pop_back();
+#if PLATFORM_DSI
+            // A burst (an explosion relights a few hundred cells) doubled the
+            // queue to ~28 KB that it then kept for good: let it go once empty.
+            if (lightingToUpdate.empty() && lightingToUpdate.capacity() > 128)
+                std::vector<MetadataChunkBlock>().swap(lightingToUpdate);
+#endif
+            // Cleared before the job runs, so propagation inside it can queue
+            // this cell again exactly as it could when the queue was scanned.
+            if (isSingleCellLightingJob(metadataChunkBlock))
+            {
+                lightingQueuedCells.erase(LightingQueueCellSet::key(
+                    metadataChunkBlock.skyBlock, metadataChunkBlock.minX,
+                    metadataChunkBlock.minY, metadataChunkBlock.minZ));
+            }
+#if PLATFORM_DSI
+            // Each cell of the job gets a complete update (dsiFloodLight()),
+            // which settles in one go what the per-cell relaxation spread
+            // over many more jobs -- and so many more ticks.
+            {
+                const int_t jobMinY = metadataChunkBlock.minY < 0 ? 0 : metadataChunkBlock.minY;
+                const int_t jobMaxY = metadataChunkBlock.maxY >= WorldHeight::HEIGHT ? WorldHeight::HEIGHT - 1 : metadataChunkBlock.maxY;
+                const long_t cells = static_cast<long_t>(metadataChunkBlock.maxX - metadataChunkBlock.minX + 1) *
+                    (jobMaxY - jobMinY + 1) * (metadataChunkBlock.maxZ - metadataChunkBlock.minZ + 1);
+                if (cells > 0 && cells <= 4096 && metadataChunkBlock.skyBlock == EnumSkyBlock::Block)
+                {
+                    // Block-light cells are only noted here and settled
+                    // together, as the sources of one fill
+                    // (dsiStartLightFill()): the jobs of a lava fall, a
+                    // glowstone cluster or a row of torches are neighbours,
+                    // and one flood each lit the same air again for every one
+                    // of them -- 82M instructions against 37M for the same
+                    // light after 12 lava springs and 5 glowstone clusters in
+                    // an ARM-emulated run.
+                    for (int_t jx = metadataChunkBlock.minX; jx <= metadataChunkBlock.maxX; ++jx)
+                        for (int_t jz = metadataChunkBlock.minZ; jz <= metadataChunkBlock.maxZ; ++jz)
+                            for (int_t jy = jobMinY; jy <= jobMaxY; ++jy)
+                            {
+                                dsiLightBatchCells.push_back(jx);
+                                dsiLightBatchCells.push_back(jy);
+                                dsiLightBatchCells.push_back(jz);
+                            }
+                    if (dsiLightBatchCells.size() >= 3u * 256u && dsiAdvanceBlockLight(true))
+                    {
+                        lightingUpdatesCounter--;
+                        if (--lightingDirtyFlushCountdown <= 0)
+                        {
+                            markingFromLighting = true;
+                            lightingDirtyRegions.end(this);
+                            markingFromLighting = false;
+                        }
+                        return true;
+                    }
+                }
+                else if (cells > 0 && cells <= 4096)
+                {
+                    for (int_t jx = metadataChunkBlock.minX; jx <= metadataChunkBlock.maxX; ++jx)
+                        for (int_t jz = metadataChunkBlock.minZ; jz <= metadataChunkBlock.maxZ; ++jz)
+                            for (int_t jy = jobMinY; jy <= jobMaxY; ++jy)
+                                dsiFloodLight(const_cast<EnumSkyBlock *>(metadataChunkBlock.skyBlock), jx, jy, jz);
+                }
+                else if (cells > 0)
+                {
+                    // The general relight reads light: what is noted first.
+                    dsiBeginBlockLightBatch();
+                    dsiEndBlockLightBatch();
+                    metadataChunkBlock.updateLight(this);
+                }
+            }
+#else
+            metadataChunkBlock.updateLight(this);
+#endif
+
+            // Returning true is what the callers already understand as "there is
+            // still lighting queued", so yielding on the clock needs no new
+            // protocol: the per-frame caller comes back next frame and the
+            // preload drain (Minecraft::preloadWorld) simply re-enters and
+            // starts a fresh budget until the queue is empty.
+            //
+            // interactiveBurst no longer exempts this check (it used to read
+            // `&& !interactiveBurst` here). That exemption let a placed torch
+            // or a dug block's lighting flood run to completion in one call
+            // with NO wall-clock bound at all -- the raised job count
+            // (PLATFORM_LIGHTING_INTERACTIVE_BURST) above is a count, not a
+            // time limit, and one MetadataChunkBlock job is a flood fill over
+            // a box whose real cost varies by more than an order of magnitude
+            // with what it actually touches. An ordinary interactive edit
+            // next to an open-area skylight column can make a "short" queue
+            // surprisingly expensive, with nothing here to stop it short of
+            // the whole queue draining -- a single-frame stall with no
+            // bound, on top of this platform's own CPU already being this
+            // engine's weakest. Reusing PLATFORM_LIGHTING_BUDGET_US (the same
+            // bound streaming lighting already respects) instead of a new
+            // distinct interactive value keeps this a pure bug fix: every
+            // platform just gets the SAME existing budget enforced on BOTH
+            // paths instead of only one, no new tuning surface, no platform-
+            // specific values to add anywhere.
+            if (PLATFORM_LIGHTING_BUDGET_US > 0)
+            {
+                const uint64_t nowUs = PlatformCompat::getMonotonicMicros();
+                if (nowUs > budgetStartUs &&
+                    nowUs - budgetStartUs >= budgetUs)
+                {
+                    lightingUpdatesCounter--;
+                    if (--lightingDirtyFlushCountdown <= 0)
+                    {
+                        markingFromLighting = true;
+                        lightingDirtyRegions.end(this);
+                        markingFromLighting = false;
+                    }
+                    return true;
+                }
+            }
+        }
+
+#if PLATFORM_DSI
+        // The queue is empty: what its jobs noted, as far as the budget goes.
+        if (dsiAdvanceBlockLight(true))
+        {
+            lightingUpdatesCounter--;
+            if (--lightingDirtyFlushCountdown <= 0)
+            {
+                markingFromLighting = true;
+                lightingDirtyRegions.end(this);
+                markingFromLighting = false;
+            }
+            return true;
+        }
+#endif
+        // The flood (or the whole queue) actually emptied -- always flush
+        // now regardless of the countdown, instead of leaving a completed
+        // drain's marks sitting unflushed until some later, unrelated call.
+        lightingUpdatesCounter--;
+        markingFromLighting = true;
+        lightingDirtyRegions.end(this);
+        markingFromLighting = false;
+        return false;
+    }
+    catch (...)
+    {
+        lightingUpdatesCounter--;
+#if PLATFORM_DSI
+        dsiLightBatchCells.clear();
+        dsiLightFill.active = false;
+#endif
+        // Never leave the accumulator active across an abnormal exit: a
+        // later call re-entering while it thinks a drain is already in
+        // progress would silently keep batching marks that this exception
+        // already abandoned mid-drain.
+        if (lightingDirtyRegions.isActive())
+        {
+            markingFromLighting = true;
+            lightingDirtyRegions.end(this);
+            markingFromLighting = false;
+        }
+        throw;
+    }
+}
+
+#if PLATFORM_DSI
+bool World::dsiUpdatingLightingWithin(long budgetUs)
+{
+    dsiLightingBudgetOverrideUs = budgetUs > 0 ? budgetUs : 1;
+    bool more = false;
+    try
+    {
+        more = updatingLighting();
+    }
+    catch (...)
+    {
+        dsiLightingBudgetOverrideUs = 0;
+        throw;
+    }
+    dsiLightingBudgetOverrideUs = 0;
+    return more;
+}
+#endif
+
+int_t World::getPendingLightingUpdateCount() const
+{
+#if PLATFORM_DSI
+    // A fill in progress or cells noted for one are work still queued.
+    if (dsiLightFill.active || !dsiLightBatchCells.empty())
+        return (int_t)lightingToUpdate.size() + 1;
+#endif
+    return (int_t)lightingToUpdate.size();
+}
+
+void World::updateAllLightTypes(int_t x, int_t y, int_t z)
+{
+    if (worldProvider != nullptr && !worldProvider->hasNoSky)
+        updateLightByType(EnumSkyBlock::Sky, x, y, z);
+    updateLightByType(EnumSkyBlock::Block, x, y, z);
+}
+
+int_t World::computeSkyLightValue(int_t currentLight, int_t x, int_t y, int_t z, int_t blockId, int_t opacity)
+{
+    (void)currentLight;
+    (void)blockId;
+    int_t result = 0;
+    if (canBlockSeeTheSky(x, y, z))
+    {
+        result = 15;
+    }
+    else
+    {
+        if (opacity == 0)
+            opacity = 1;
+        result = std::max(result, getSavedLightValue(EnumSkyBlock::Sky, x - 1, y, z) - opacity);
+        result = std::max(result, getSavedLightValue(EnumSkyBlock::Sky, x + 1, y, z) - opacity);
+        result = std::max(result, getSavedLightValue(EnumSkyBlock::Sky, x, y - 1, z) - opacity);
+        result = std::max(result, getSavedLightValue(EnumSkyBlock::Sky, x, y + 1, z) - opacity);
+        result = std::max(result, getSavedLightValue(EnumSkyBlock::Sky, x, y, z - 1) - opacity);
+        result = std::max(result, getSavedLightValue(EnumSkyBlock::Sky, x, y, z + 1) - opacity);
+    }
+    return result;
+}
+
+int_t World::computeBlockLightValue(int_t currentLight, int_t x, int_t y, int_t z, int_t blockId, int_t opacity)
+{
+    (void)currentLight;
+    int_t result = (blockId >= 0 && blockId < Block::BLOCK_REGISTRY_SIZE) ? Block::lightValue[blockId] : 0;
+    result = std::max(result, getSavedLightValue(EnumSkyBlock::Block, x - 1, y, z) - opacity);
+    result = std::max(result, getSavedLightValue(EnumSkyBlock::Block, x + 1, y, z) - opacity);
+    result = std::max(result, getSavedLightValue(EnumSkyBlock::Block, x, y - 1, z) - opacity);
+    result = std::max(result, getSavedLightValue(EnumSkyBlock::Block, x, y + 1, z) - opacity);
+    result = std::max(result, getSavedLightValue(EnumSkyBlock::Block, x, y, z - 1) - opacity);
+    result = std::max(result, getSavedLightValue(EnumSkyBlock::Block, x, y, z + 1) - opacity);
+    return result;
+}
+
+#if PLATFORM_DSI
+// The DSi light engine. The Beta-style queue the console path used before
+// (MetadataChunkBlock jobs, one cell relaxed per job, every changed
+// neighbour queued again) spread a torch's light a few cells per tick and,
+// with its 768-job cap, dropped updates outright while chunks streamed in --
+// the slow torches and the black patches of build d3b8eb1. This is the
+// release game's flood fill instead: the whole change around a cell in one
+// call, cells read straight from the section arrays of the 5x5 chunks around
+// it (every cell within the fill's reach of 17 is inside them).
+namespace
+{
+#define DSI_FLOOD_INLINE inline __attribute__((always_inline))
+// dsiFloodLight()'s view of the 5x5 chunks around the cell it starts from:
+// every storage section's pointer resolved once, so a cell read is a table
+// index and a nibble read (an ARM-emulated torch placement spent 70% of its
+// ~6M instructions finding chunks and sections again for every read).
+struct DsiFloodWindow
+{
+    static constexpr int_t kSections = WorldHeight::SECTION_COUNT;
+    int_t baseX = 0, baseZ = 0; // block coordinates of the window's corner
+    bool sky = false;
+    int_t defaultLight = 0;
+    Chunk *chunks[25];
+    // Section pointers, re-read every call (a block write can create a
+    // section without any chunk loading): first only for the columns the
+    // check of the start cell reads, all 25 once the fill really runs -- a
+    // lighting job floods cell after cell, most of them changing nothing.
+    ExtendedBlockStorage *sections[25 * kSections];
+
+    // The window column of (bx, bz), -1 outside it or where no chunk is.
+    DSI_FLOOD_INLINE int_t column(int_t bx, int_t bz) const
+    {
+        const unsigned lx = static_cast<unsigned>(bx - baseX);
+        const unsigned lz = static_cast<unsigned>(bz - baseZ);
+        if (lx >= 80u || lz >= 80u)
+            return -1;
+        const int_t c = static_cast<int_t>((lx >> 4) * 5u + (lz >> 4));
+        return chunks[c] != nullptr ? c : -1;
+    }
+    void loadColumn(int_t c)
+    {
+        ExtendedBlockStorage **storage = chunks[c] != nullptr ? chunks[c]->getBlockStorageArray() : nullptr;
+        for (int_t s = 0; s < kSections; ++s)
+            sections[c * kSections + s] = storage != nullptr ? storage[s] : nullptr;
+    }
+    void loadColumnAt(int_t bx, int_t bz)
+    {
+        const unsigned lx = static_cast<unsigned>(bx - baseX);
+        const unsigned lz = static_cast<unsigned>(bz - baseZ);
+        if (lx < 80u && lz < 80u)
+            loadColumn(static_cast<int_t>((lx >> 4) * 5u + (lz >> 4)));
+    }
+    // Chunk::getSavedLightValue()'s answers: y clamped, a missing chunk or
+    // section gives the type's default.
+    DSI_FLOOD_INLINE int_t lightAt(int_t bx, int_t by, int_t bz) const
+    {
+        if (by < 0) by = 0;
+        else if (by >= WorldHeight::HEIGHT) by = WorldHeight::HEIGHT - 1;
+        const int_t c = column(bx, bz);
+        if (c < 0)
+            return defaultLight;
+        const ExtendedBlockStorage *section = sections[c * kSections + (by >> 4)];
+        if (section == nullptr)
+            return defaultLight;
+        return sky ? section->getExtSkylightValue(bx & 15, by & 15, bz & 15)
+                   : section->getExtBlocklightValue(bx & 15, by & 15, bz & 15);
+    }
+    DSI_FLOOD_INLINE int_t idAt(int_t bx, int_t by, int_t bz) const
+    {
+        if (by < 0 || by >= WorldHeight::HEIGHT)
+            return 0;
+        const int_t c = column(bx, bz);
+        if (c < 0)
+            return 0;
+        const ExtendedBlockStorage *section = sections[c * kSections + (by >> 4)];
+        return section != nullptr ? section->getExtBlockID(bx & 15, by & 15, bz & 15) : 0;
+    }
+    static DSI_FLOOD_INLINE int_t opacityOf(int_t id)
+    {
+        const int_t o = (id > 0 && id < Block::BLOCK_REGISTRY_SIZE) ? Block::lightOpacity[id] : 0;
+        return o == 0 ? 1 : o;
+    }
+    // Chunk::setLightValue(): a missing section is created through it (and
+    // its pointer re-read); an existing one is written directly.
+    DSI_FLOOD_INLINE bool setLight(EnumSkyBlock *type, int_t bx, int_t by, int_t bz, int_t value)
+    {
+        if (by < 0 || by >= WorldHeight::HEIGHT)
+            return false;
+        const int_t c = column(bx, bz);
+        if (c < 0)
+            return false;
+        ExtendedBlockStorage *&section = sections[c * kSections + (by >> 4)];
+        Chunk *chunk = chunks[c];
+        if (section == nullptr)
+        {
+            chunk->setLightValue(type, bx & 15, by, bz & 15, value);
+            section = chunk->getBlockStorageArray()[by >> 4];
+            return true;
+        }
+        chunk->isModified = true;
+        if (sky)
+            section->setExtSkylightValue(bx & 15, by & 15, bz & 15, value);
+        else
+            section->setExtBlocklightValue(bx & 15, by & 15, bz & 15, value);
+        return true;
+    }
+    // What the cell's light should be from its own emission/sky and its six
+    // neighbours (World::computeSkyLightValue()/computeBlockLightValue()).
+    DSI_FLOOD_INLINE int_t targetAt(int_t bx, int_t by, int_t bz) const
+    {
+        const int_t id = idAt(bx, by, bz);
+        const int_t opacity = opacityOf(id);
+        int_t result;
+        if (sky)
+        {
+            const int_t c = column(bx, bz);
+            if (c >= 0 && by >= chunks[c]->heightMap[(bz & 15) << 4 | (bx & 15)])
+                return 15;
+            result = 0;
+        }
+        else
+        {
+            result = (id > 0 && id < Block::BLOCK_REGISTRY_SIZE) ? Block::lightValue[id] : 0;
+        }
+        // No neighbour can give more than 15 - opacity: stop reading once
+        // that is reached (a lit cell next to the source, most of a torch's
+        // first ring).
+        const int_t ceiling = 15 - opacity;
+        int_t n;
+        if (result >= ceiling) return result;
+        if ((n = lightAt(bx - 1, by, bz) - opacity) > result && (result = n) >= ceiling) return result;
+        if ((n = lightAt(bx + 1, by, bz) - opacity) > result && (result = n) >= ceiling) return result;
+        if ((n = lightAt(bx, by - 1, bz) - opacity) > result && (result = n) >= ceiling) return result;
+        if ((n = lightAt(bx, by + 1, bz) - opacity) > result && (result = n) >= ceiling) return result;
+        if ((n = lightAt(bx, by, bz - 1) - opacity) > result && (result = n) >= ceiling) return result;
+        if ((n = lightAt(bx, by, bz + 1) - opacity) > result) result = n;
+        return result;
+    }
+};
+}
+
+int_t World::dsiStitchBlockLight(Chunk *a, Chunk *b)
+{
+    if (a == nullptr || b == nullptr || a == b || a->isEmptyChunk() || b->isEmptyChunk())
+        return 0;
+    const bool east = b->xPosition != a->xPosition; // else south (z + 1)
+    const int_t baseAX = a->xPosition * 16, baseAZ = a->zPosition * 16;
+    const int_t baseBX = b->xPosition * 16, baseBZ = b->zPosition * 16;
+    int_t floods = 0;
+    for (int_t s = 0; s < WorldHeight::SECTION_COUNT; ++s)
+    {
+        for (int_t y = 0; y < 16; ++y)
+        {
+            const ExtendedBlockStorage *sectionA = a->getBlockStorageArray()[s];
+            const ExtendedBlockStorage *sectionB = b->getBlockStorageArray()[s];
+            if (sectionA == nullptr && sectionB == nullptr)
+                break;
+            for (int_t t = 0; t < 16; ++t)
+            {
+                const int_t ax = east ? 15 : t, az = east ? t : 15;
+                const int_t bx = east ? 0 : t, bz = east ? t : 0;
+                const int_t lightA = sectionA != nullptr ? sectionA->getExtBlocklightValue(ax, y, az) : 0;
+                const int_t lightB = sectionB != nullptr ? sectionB->getExtBlocklightValue(bx, y, bz) : 0;
+                const int_t difference = lightA - lightB;
+                // Equal, or one apart: what a neighbour gives at best.
+                if (difference >= -1 && difference <= 1)
+                    continue;
+                const bool darkerIsB = difference > 0;
+                const ExtendedBlockStorage *darkSection = darkerIsB ? sectionB : sectionA;
+                const int_t darkId = darkSection != nullptr
+                    ? darkSection->getExtBlockID(darkerIsB ? bx : ax, y, darkerIsB ? bz : az) : 0;
+                int_t opacity = (darkId > 0 && darkId < Block::BLOCK_REGISTRY_SIZE) ? Block::lightOpacity[darkId] : 0;
+                if (opacity < 1)
+                    opacity = 1;
+                if ((darkerIsB ? lightA : lightB) - opacity <= (darkerIsB ? lightB : lightA))
+                    continue; // opaque, or already as bright as this neighbour makes it
+                // Every such cell is a source of one fill at the end (the
+                // batch): flooded one by one, each cell down a lit border
+                // raised the air its neighbours had just raised.
+                dsiLightBatchCells.push_back(darkerIsB ? baseBX + bx : baseAX + ax);
+                dsiLightBatchCells.push_back(s * 16 + y);
+                dsiLightBatchCells.push_back(darkerIsB ? baseBZ + bz : baseAZ + az);
+                ++floods;
+            }
+        }
+    }
+    if (floods > 0 && dsiLightBatchDepth == 0)
+    {
+        dsiBeginBlockLightBatch();
+        dsiEndBlockLightBatch();
+    }
+    return floods;
+}
+
+int_t World::dsiFloodLight(EnumSkyBlock *type, int_t x, int_t y, int_t z)
+{
+    if (type == nullptr || y < 0 || y >= WorldHeight::HEIGHT)
+        return 0;
+    const bool sky = type == EnumSkyBlock::Sky;
+    if (sky && worldProvider != nullptr && worldProvider->hasNoSky)
+        return 0;
+
+    const int_t baseCX = JavaArithmetic::intShr(x, 4) - 2;
+    const int_t baseCZ = JavaArithmetic::intShr(z, 4) - 2;
+    // The window lives in static storage (1.7 KB would be a lot of the DTCM
+    // stack); a nested call -- none is expected -- gets its own on the heap.
+    static DsiFloodWindow s_window;
+    static bool s_windowBusy = false;
+    // Its chunk pointers stay valid while no chunk loads or unloads (the
+    // provider's topology version): the jobs of a lighting pass flood cell
+    // after cell of the same area, and each looked up its 25 chunks again.
+    static std::uint32_t s_windowTopology = 0;
+    struct WindowLease
+    {
+        DsiFloodWindow *window;
+        bool heap;
+        WindowLease() : window(s_windowBusy ? new DsiFloodWindow : &s_window), heap(s_windowBusy) { if (!heap) s_windowBusy = true; }
+        ~WindowLease() { if (heap) delete window; else s_windowBusy = false; }
+    } lease;
+    DsiFloodWindow &w = *lease.window;
+    const std::uint32_t topology = getChunkTopologyVersion();
+    const bool reuseChunks = !lease.heap && topology != 0u && g_dsiFloodWindowWorld == this &&
+        s_windowTopology == topology && w.baseX == baseCX * 16 && w.baseZ == baseCZ * 16;
+    w.baseX = baseCX * 16;
+    w.baseZ = baseCZ * 16;
+    w.sky = sky;
+    w.defaultLight = type->defaultLightValue;
+    if (!reuseChunks)
+    {
+        for (int_t i = 0; i < 5; ++i)
+            for (int_t j = 0; j < 5; ++j)
+            {
+                Chunk *chunk = getChunkIfExists(baseCX + i, baseCZ + j);
+                if (chunk != nullptr && chunk->isEmptyChunk())
+                    chunk = nullptr;
+                w.chunks[i * 5 + j] = chunk;
+            }
+    }
+    if (!lease.heap)
+    {
+        g_dsiFloodWindowWorld = this;
+        s_windowTopology = topology;
+    }
+    if (w.chunks[12] == nullptr)
+        return 0;
+
+    // The box to rebuild grows only with cells whose light a drawn face can
+    // show: a block that is not air, or air next to one. With flat lighting
+    // a face takes the light of the cell in front of it, so a cell of air
+    // with air all round shows on no face -- a torch's light spreading
+    // through a room or the open air marked every section it reached
+    // (log cde044f7: placing torches took the meshing with it). Smooth
+    // lighting reads the corners too: every cell counts there.
+    const bool dsiAnyCellShows = Minecraft::isAmbientOcclusionEnabled();
+    int_t minX = 0, minY = 0, minZ = 0, maxX = -1, maxY = -1, maxZ = -1;
+    bool dsiBoxEmpty = true;
+    int_t changed = 0;
+    auto setLight = [&](int_t bx, int_t by, int_t bz, int_t value) __attribute__((always_inline))
+    {
+        if (!w.setLight(type, bx, by, bz, value))
+            return;
+        ++changed;
+        // Inside the box already: it cannot grow it, nothing to test.
+        if (!dsiBoxEmpty && bx >= minX && bx <= maxX && by >= minY && by <= maxY && bz >= minZ && bz <= maxZ)
+            return;
+        if (!dsiAnyCellShows && w.idAt(bx, by, bz) == 0 &&
+            w.idAt(bx - 1, by, bz) == 0 && w.idAt(bx + 1, by, bz) == 0 &&
+            w.idAt(bx, by - 1, bz) == 0 && w.idAt(bx, by + 1, bz) == 0 &&
+            w.idAt(bx, by, bz - 1) == 0 && w.idAt(bx, by, bz + 1) == 0)
+            return;
+        if (dsiBoxEmpty)
+        {
+            dsiBoxEmpty = false;
+            minX = maxX = bx;
+            minY = maxY = by;
+            minZ = maxZ = bz;
+            return;
+        }
+        if (bx < minX) minX = bx;
+        if (bx > maxX) maxX = bx;
+        if (by < minY) minY = by;
+        if (by > maxY) maxY = by;
+        if (bz < minZ) minZ = bz;
+        if (bz > maxZ) maxZ = bz;
+    };
+
+    // Level-by-level fill (the later releases' engine) instead of 1.2.5's
+    // relight, which recomputed every listed cell from all six neighbours and
+    // listed each one again for every brighter neighbour it had: an emulated
+    // torch placement popped ~10x the cells it lit. Same light at the end.
+    //
+    // List entries: offsets from (x, y, z) + 32 in 6 bits each, the level in
+    // bits 18-21. Reach: a darkening runs at most 15 cells out and the refill
+    // only raises cells it zeroed (or, when brightening, cells within 14), so
+    // every offset fits in [-32, 31] and every cell read is in the window.
+    int_t *const list = lightUpdateBlockList.data();
+    const int_t listSize = static_cast<int_t>(lightUpdateBlockList.size());
+    auto pack = [x, y, z](int_t bx, int_t by, int_t bz, int_t level)
+    {
+        return (bx - x + 32) | ((by - y + 32) << 6) | ((bz - z + 32) << 12) | (level << 18);
+    };
+    // The light a cell has of its own: its block's emission, or for sky 15 at
+    // or above the column's height.
+    auto baseLightAt = [&w](int_t bx, int_t by, int_t bz) -> int_t
+    {
+        if (w.sky)
+        {
+            const int_t c = w.column(bx, bz);
+            return (c >= 0 && by >= w.chunks[c]->heightMap[(bz & 15) << 4 | (bx & 15)]) ? 15 : 0;
+        }
+        const int_t id = w.idAt(bx, by, bz);
+        return (id > 0 && id < Block::BLOCK_REGISTRY_SIZE) ? Block::lightValue[id] : 0;
+    };
+    // The start cell and its four horizontal neighbours' columns (at most
+    // three distinct ones) answer the check; most calls end there.
+    w.loadColumnAt(x, z);
+    if (((x - 1) >> 4) != (x >> 4)) w.loadColumnAt(x - 1, z);
+    if (((x + 1) >> 4) != (x >> 4)) w.loadColumnAt(x + 1, z);
+    if (((z - 1) >> 4) != (z >> 4)) w.loadColumnAt(x, z - 1);
+    if (((z + 1) >> 4) != (z >> 4)) w.loadColumnAt(x, z + 1);
+    const int_t oldLight = w.lightAt(x, y, z);
+    const int_t newLight = w.targetAt(x, y, z);
+    if (newLight == oldLight)
+        return 0;
+    for (int_t c = 0; c < 25; ++c)
+        w.loadColumn(c);
+    // Brightening sources wait at the top of the list while a darkening
+    // runs up from the bottom (they cannot meet: neither half outgrows the
+    // cells within 15 of the start).
+    int_t seedTop = listSize;
+    int_t writeIndex = 0;
+    if (newLight < oldLight)
+    {
+        // Darken: every cell this one's old light could have reached goes to
+        // 0; a neighbour at least as bright as what came through here is lit
+        // from elsewhere and becomes a source of the refill.
+        setLight(x, y, z, 0);
+        list[writeIndex++] = pack(x, y, z, oldLight);
+        int_t readIndex = 0;
+        while (readIndex < writeIndex)
+        {
+            const int_t packed = list[readIndex++];
+            const int_t px = (packed & 63) - 32 + x;
+            const int_t py = ((packed >> 6) & 63) - 32 + y;
+            const int_t pz = ((packed >> 12) & 63) - 32 + z;
+            const int_t level = (packed >> 18) & 15;
+            for (int_t side = 0; side < 6; ++side)
+            {
+                int_t nx = px, ny = py, nz = pz;
+                switch (side)
+                {
+                    case 0: --nx; break;
+                    case 1: ++nx; break;
+                    case 2: --ny; break;
+                    case 3: ++ny; break;
+                    case 4: --nz; break;
+                    default: ++nz; break;
+                }
+                if (ny < 0 || ny >= WorldHeight::HEIGHT)
+                    continue;
+                const int_t neighbourLight = w.lightAt(nx, ny, nz);
+                if (neighbourLight == 0)
+                    continue;
+                if (neighbourLight < level)
+                {
+                    setLight(nx, ny, nz, 0);
+                    if (writeIndex < seedTop)
+                        list[writeIndex++] = pack(nx, ny, nz, neighbourLight);
+                    const int_t base = baseLightAt(nx, ny, nz);
+                    if (base > 0 && seedTop > writeIndex)
+                        list[--seedTop] = pack(nx, ny, nz, base);
+                }
+                else if (seedTop > writeIndex)
+                {
+                    list[--seedTop] = pack(nx, ny, nz, neighbourLight);
+                }
+            }
+        }
+        const int_t base = baseLightAt(x, y, z);
+        if (base > 0 && seedTop > writeIndex)
+            list[--seedTop] = pack(x, y, z, base);
+        // The sources to the bottom of the list, for the refill.
+        writeIndex = 0;
+        for (int_t i = seedTop; i < listSize; ++i)
+        {
+            const int_t packed = list[i];
+            const int_t px = (packed & 63) - 32 + x;
+            const int_t py = ((packed >> 6) & 63) - 32 + y;
+            const int_t pz = ((packed >> 12) & 63) - 32 + z;
+            const int_t level = (packed >> 18) & 15;
+            if (w.lightAt(px, py, pz) < level)
+                setLight(px, py, pz, level);
+            list[writeIndex++] = packed;
+        }
+    }
+    else if (newLight > oldLight)
+    {
+        setLight(x, y, z, newLight);
+        list[writeIndex++] = pack(x, y, z, newLight);
+    }
+    // Refill: each listed cell gives its neighbours its level less their
+    // opacity, where that is more than they have. An entry whose cell has
+    // since been raised further is stale (the raise listed it again).
+    int_t readIndex = 0;
+    while (readIndex < writeIndex)
+    {
+        const int_t packed = list[readIndex++];
+        const int_t px = (packed & 63) - 32 + x;
+        const int_t py = ((packed >> 6) & 63) - 32 + y;
+        const int_t pz = ((packed >> 12) & 63) - 32 + z;
+        const int_t level = (packed >> 18) & 15;
+        if (level <= 1 || w.lightAt(px, py, pz) != level)
+            continue;
+        for (int_t side = 0; side < 6; ++side)
+        {
+            int_t nx = px, ny = py, nz = pz;
+            switch (side)
+            {
+                case 0: --nx; break;
+                case 1: ++nx; break;
+                case 2: --ny; break;
+                case 3: ++ny; break;
+                case 4: --nz; break;
+                default: ++nz; break;
+            }
+            if (ny < 0 || ny >= WorldHeight::HEIGHT)
+                continue;
+            const int_t candidate = level - DsiFloodWindow::opacityOf(w.idAt(nx, ny, nz));
+            if (candidate > w.lightAt(nx, ny, nz))
+            {
+                setLight(nx, ny, nz, candidate);
+                if (writeIndex < listSize)
+                    list[writeIndex++] = pack(nx, ny, nz, candidate);
+            }
+        }
+    }
+
+    if (changed > 0 && !dsiBoxEmpty)
+    {
+        // One mark for the whole box (a section rebuild picks up every cell
+        // in it). Inside a lighting pass it goes to the pass's own batch.
+        if (lightingDirtyRegions.isActive() && !markingFromPlayerEdit)
+        {
+            // The batch keeps one box per section: give each section the
+            // box touches its own two corners.
+            for (int_t sx = JavaArithmetic::intShr(minX, 4); sx <= JavaArithmetic::intShr(maxX, 4); ++sx)
+                for (int_t sy = minY >> 4; sy <= (maxY >> 4); ++sy)
+                    for (int_t sz = JavaArithmetic::intShr(minZ, 4); sz <= JavaArithmetic::intShr(maxZ, 4); ++sz)
+                    {
+                        auto clampTo = [](int_t v, int_t lo) { return v < lo ? lo : (v > lo + 15 ? lo + 15 : v); };
+                        lightingDirtyRegions.add(this, clampTo(minX, sx << 4), clampTo(minY, sy << 4), clampTo(minZ, sz << 4));
+                        lightingDirtyRegions.add(this, clampTo(maxX, sx << 4), clampTo(maxY, sy << 4), clampTo(maxZ, sz << 4));
+                    }
+        }
+        else
+        {
+            const bool wasLighting = markingFromLighting;
+            markingFromLighting = !markingFromPlayerEdit;
+            markBlocksDirty(minX - 1, minY - 1, minZ - 1, maxX + 1, maxY + 1, maxZ + 1);
+            markingFromLighting = wasLighting;
+        }
+    }
+    return changed;
+}
+
+namespace
+{
+// The batch fill's window (see World::dsiEndBlockLightBatch()); its chunk and
+// section pointers are looked up again on every call that uses it, so a fill
+// that waits between two ticks never reads through a stale one.
+DsiFloodWindow s_fillWindow;
+
+void dsiLoadFillWindow(World *world, int_t baseCX, int_t baseCZ)
+{
+    DsiFloodWindow &w = s_fillWindow;
+    w.baseX = baseCX * 16;
+    w.baseZ = baseCZ * 16;
+    w.sky = false;
+    w.defaultLight = EnumSkyBlock::Block->defaultLightValue;
+    for (int_t i = 0; i < 5; ++i)
+        for (int_t j = 0; j < 5; ++j)
+        {
+            Chunk *chunk = world->getChunkIfExists(baseCX + i, baseCZ + j);
+            if (chunk != nullptr && chunk->isEmptyChunk())
+                chunk = nullptr;
+            w.chunks[i * 5 + j] = chunk;
+        }
+    for (int_t c = 0; c < 25; ++c)
+        w.loadColumn(c);
+}
+
+// The fill's two moves over the window and the ring. Ring entries: the cell's
+// place in the window (7 bits x, 7 bits z, 8 bits y), its level in bits 22-25.
+struct DsiLightFillSteps
+{
+    DsiFloodWindow &w;
+    World::DsiLightFill &fill;
+    int_t *const ring;
+    const unsigned ringMask;
+
+    DSI_FLOOD_INLINE void raise(int_t bx, int_t by, int_t bz, int_t level)
+    {
+        if (!w.setLight(EnumSkyBlock::Block, bx, by, bz, level))
+            return;
+        if (fill.changed++ == 0)
+        {
+            fill.minX = fill.maxX = bx;
+            fill.minY = fill.maxY = by;
+            fill.minZ = fill.maxZ = bz;
+        }
+        else
+        {
+            if (bx < fill.minX) fill.minX = bx;
+            if (bx > fill.maxX) fill.maxX = bx;
+            if (by < fill.minY) fill.minY = by;
+            if (by > fill.maxY) fill.maxY = by;
+            if (bz < fill.minZ) fill.minZ = bz;
+            if (bz > fill.maxZ) fill.maxZ = bz;
+        }
+        // What waits at any moment is one front of the fill, far less than the
+        // ring holds; should it be full, the raise is still made and a sweep
+        // at the end spreads the cells again.
+        if (fill.tail - fill.head <= ringMask)
+            ring[fill.tail++ & ringMask] = (bx - w.baseX) | ((bz - w.baseZ) << 7) | (by << 14) | (level << 22);
+        else
+            fill.overflowed = true;
+    }
+    // A lit cell gives each neighbour its level less the neighbour's opacity.
+    DSI_FLOOD_INLINE void spread(int_t px, int_t py, int_t pz, int_t level)
+    {
+        for (int_t side = 0; side < 6; ++side)
+        {
+            int_t nx = px, ny = py, nz = pz;
+            switch (side)
+            {
+                case 0: --nx; break;
+                case 1: ++nx; break;
+                case 2: --ny; break;
+                case 3: ++ny; break;
+                case 4: --nz; break;
+                default: ++nz; break;
+            }
+            if (ny < 0 || ny >= WorldHeight::HEIGHT)
+                continue;
+            const int_t candidate = level - DsiFloodWindow::opacityOf(w.idAt(nx, ny, nz));
+            if (candidate > w.lightAt(nx, ny, nz))
+                raise(nx, ny, nz, candidate);
+        }
+    }
+    // Empties the ring, or stops at the deadline (0 = none). True when empty.
+    bool drain(std::uint64_t deadlineUs)
+    {
+        unsigned sinceClock = 0;
+        while (fill.head != fill.tail)
+        {
+            if (deadlineUs != 0 && ++sinceClock >= 32u)
+            {
+                sinceClock = 0;
+                if (PlatformCompat::getMonotonicMicros() >= deadlineUs)
+                    return false;
+            }
+            const int_t packed = ring[fill.head++ & ringMask];
+            const int_t px = (packed & 127) + w.baseX;
+            const int_t pz = ((packed >> 7) & 127) + w.baseZ;
+            const int_t py = (packed >> 14) & 255;
+            const int_t level = (packed >> 22) & 15;
+            // Raised further since it was listed (that raise listed it again),
+            // or changed by another update while the fill waited.
+            if (level > 1 && w.lightAt(px, py, pz) == level)
+                spread(px, py, pz, level);
+        }
+        return true;
+    }
+};
+}
+
+void World::dsiBeginBlockLightBatch()
+{
+    ++dsiLightBatchDepth;
+}
+
+int_t World::dsiEndBlockLightBatch()
+{
+    if (dsiLightBatchDepth <= 0 || --dsiLightBatchDepth > 0)
+        return 0;
+    // Everything noted, to the end -- and first a fill of the lighting queue
+    // that was waiting for its next tick, if there is one.
+    int_t changed = 0;
+    while (dsiLightFill.active || !dsiLightBatchCells.empty())
+    {
+        if (!dsiLightFill.active)
+            changed += dsiStartLightFill();
+        if (dsiLightFill.active)
+        {
+            dsiRunLightFill(0);
+            changed += dsiLightFill.changed;
+        }
+    }
+    return changed;
+}
+
+int_t World::dsiStartLightFill()
+{
+    const int_t cellCount = static_cast<int_t>(dsiLightBatchCells.size() / 3);
+    int_t *const cells = dsiLightBatchCells.data();
+    int_t changed = 0;
+    if (cellCount < 4)
+    {
+        // Nothing to share between so few.
+        for (int_t i = 0; i < cellCount; ++i)
+            changed += dsiFloodLight(EnumSkyBlock::Block, cells[i * 3], cells[i * 3 + 1], cells[i * 3 + 2]);
+        dsiLightBatchCells.clear();
+        return changed;
+    }
+
+    // The 5x5-chunk window around the middle of the cells. A source must be
+    // 15 clear of its edge for its whole reach to be inside.
+    int_t minX = cells[0], maxX = cells[0], minZ = cells[2], maxZ = cells[2];
+    for (int_t i = 1; i < cellCount; ++i)
+    {
+        const int_t cx = cells[i * 3], cz = cells[i * 3 + 2];
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cz < minZ) minZ = cz;
+        if (cz > maxZ) maxZ = cz;
+    }
+    DsiLightFill &fill = dsiLightFill;
+    fill.baseCX = JavaArithmetic::intShr((minX + maxX) >> 1, 4) - 2;
+    fill.baseCZ = JavaArithmetic::intShr((minZ + maxZ) >> 1, 4) - 2;
+    fill.head = fill.tail = 0;
+    fill.overflowed = false;
+    fill.changed = 0;
+    if (dsiLightFillRing.empty())
+        dsiLightFillRing.assign(4096, 0);
+    dsiLoadFillWindow(this, fill.baseCX, fill.baseCZ);
+    DsiFloodWindow &w = s_fillWindow;
+
+    // Cells the fill does not take get the ordinary update now: those outside
+    // the window's reach and those that got darker (a light source removed, a
+    // solid block placed in lit air). The rest stay at the front of the list.
+    int_t kept = 0;
+    for (int_t i = 0; i < cellCount; ++i)
+    {
+        const int_t cx = cells[i * 3], cy = cells[i * 3 + 1], cz = cells[i * 3 + 2];
+        const unsigned lx = static_cast<unsigned>(cx - w.baseX), lz = static_cast<unsigned>(cz - w.baseZ);
+        if (lx - 15u <= 49u && lz - 15u <= 49u && cy >= 0 && cy < WorldHeight::HEIGHT && w.column(cx, cz) >= 0 &&
+            w.targetAt(cx, cy, cz) >= w.lightAt(cx, cy, cz))
+        {
+            cells[kept * 3] = cx;
+            cells[kept * 3 + 1] = cy;
+            cells[kept * 3 + 2] = cz;
+            ++kept;
+            continue;
+        }
+        changed += dsiFloodLight(EnumSkyBlock::Block, cx, cy, cz);
+        // That update can have created a section.
+        for (int_t c = 0; c < 25; ++c)
+            w.loadColumn(c);
+    }
+    // The brighter ones are the sources of one fill.
+    DsiLightFillSteps steps{w, fill, dsiLightFillRing.data(), static_cast<unsigned>(dsiLightFillRing.size()) - 1u};
+    for (int_t i = 0; i < kept; ++i)
+    {
+        const int_t cx = cells[i * 3], cy = cells[i * 3 + 1], cz = cells[i * 3 + 2];
+        const int_t target = w.targetAt(cx, cy, cz);
+        if (target > w.lightAt(cx, cy, cz))
+            steps.raise(cx, cy, cz, target);
+    }
+    dsiLightBatchCells.clear();
+    fill.active = fill.head != fill.tail;
+    return changed;
+}
+
+bool World::dsiRunLightFill(std::uint64_t deadlineUs)
+{
+    DsiLightFill &fill = dsiLightFill;
+    if (!fill.active)
+        return true;
+    dsiLoadFillWindow(this, fill.baseCX, fill.baseCZ);
+    DsiFloodWindow &w = s_fillWindow;
+    DsiLightFillSteps steps{w, fill, dsiLightFillRing.data(), static_cast<unsigned>(dsiLightFillRing.size()) - 1u};
+    if (!steps.drain(deadlineUs))
+        return false;
+    while (fill.overflowed)
+    {
+        // Every lit cell of the changed box spreads again, the ring drained
+        // as the sweep goes.
+        fill.overflowed = false;
+        const int_t x0 = fill.minX, x1 = fill.maxX, y0 = fill.minY, y1 = fill.maxY, z0 = fill.minZ, z1 = fill.maxZ;
+        for (int_t sx = x0; sx <= x1; ++sx)
+            for (int_t sz = z0; sz <= z1; ++sz)
+            {
+                for (int_t sy = y0; sy <= y1; ++sy)
+                {
+                    const int_t level = w.lightAt(sx, sy, sz);
+                    if (level > 1)
+                        steps.spread(sx, sy, sz, level);
+                }
+                steps.drain(0);
+            }
+    }
+    fill.active = false;
+    if (fill.changed > 0)
+    {
+        // As dsiFloodLight() marks its box: inside a lighting pass to the
+        // pass's own batch, two corners per section the box touches.
+        if (lightingDirtyRegions.isActive() && !markingFromPlayerEdit)
+        {
+            for (int_t sx = JavaArithmetic::intShr(fill.minX, 4); sx <= JavaArithmetic::intShr(fill.maxX, 4); ++sx)
+                for (int_t sy = fill.minY >> 4; sy <= (fill.maxY >> 4); ++sy)
+                    for (int_t sz = JavaArithmetic::intShr(fill.minZ, 4); sz <= JavaArithmetic::intShr(fill.maxZ, 4); ++sz)
+                    {
+                        auto clampTo = [](int_t v, int_t lo) { return v < lo ? lo : (v > lo + 15 ? lo + 15 : v); };
+                        lightingDirtyRegions.add(this, clampTo(fill.minX, sx << 4), clampTo(fill.minY, sy << 4), clampTo(fill.minZ, sz << 4));
+                        lightingDirtyRegions.add(this, clampTo(fill.maxX, sx << 4), clampTo(fill.maxY, sy << 4), clampTo(fill.maxZ, sz << 4));
+                    }
+        }
+        else
+        {
+            const bool wasLighting = markingFromLighting;
+            markingFromLighting = !markingFromPlayerEdit;
+            markBlocksDirty(fill.minX - 1, fill.minY - 1, fill.minZ - 1, fill.maxX + 1, fill.maxY + 1, fill.maxZ + 1);
+            markingFromLighting = wasLighting;
+        }
+    }
+    return true;
+}
+#endif
+
+void World::updateLightByType(EnumSkyBlock *type, int_t x, int_t y, int_t z)
+{
+    if (type == nullptr)
+        return;
+
+#if PLATFORM_DSI
+    if (dsiLightBatchDepth > 0 && type == EnumSkyBlock::Block)
+    {
+        dsiLightBatchCells.push_back(x);
+        dsiLightBatchCells.push_back(y);
+        dsiLightBatchCells.push_back(z);
+        return;
+    }
+    // DSi: the flood fill, through direct section access (dsiFloodLight()).
+    dsiFloodLight(type, x, y, z);
+    return;
+#elif PLATFORM_CONSOLE_LOW
+    // The low-memory console backend deliberately keeps OptiCraft's deferred and
+    // mergeable lighting scheduler.  It preserves the result while avoiding the
+    // synchronous 32K-entry flood fill on the gameplay thread.
+    scheduleLightingUpdate(type, x, y, z, x, y, z);
+    return;
+#else
+    if (!doChunksNearChunkExist(x, y, z, 17))
+        return;
+
+    int_t readIndex = 0;
+    int_t writeIndex = 0;
+    const int_t oldLight = getSavedLightValue(type, x, y, z);
+    int_t blockId = getBlockId(x, y, z);
+    int_t opacity = getBlockLightOpacity(x, y, z);
+    if (opacity == 0)
+        opacity = 1;
+
+    const int_t newLight = type == EnumSkyBlock::Sky
+        ? computeSkyLightValue(oldLight, x, y, z, blockId, opacity)
+        : computeBlockLightValue(oldLight, x, y, z, blockId, opacity);
+
+    if (newLight > oldLight)
+    {
+        lightUpdateBlockList[writeIndex++] = 133152;
+    }
+    else if (newLight < oldLight)
+    {
+        lightUpdateBlockList[writeIndex++] = 133152 + (oldLight << 18);
+        while (readIndex < writeIndex)
+        {
+            const int_t packed = lightUpdateBlockList[readIndex++];
+            const int_t px = (packed & 63) - 32 + x;
+            const int_t py = ((packed >> 6) & 63) - 32 + y;
+            const int_t pz = ((packed >> 12) & 63) - 32 + z;
+            const int_t expected = (packed >> 18) & 15;
+            const int_t actual = getSavedLightValue(type, px, py, pz);
+            if (actual != expected)
+                continue;
+
+            setLightValue(type, px, py, pz, 0);
+            if (expected <= 0)
+                continue;
+
+            const int_t dx = JavaArithmetic::intAbs(JavaArithmetic::intSub(px, x));
+            const int_t dy = JavaArithmetic::intAbs(JavaArithmetic::intSub(py, y));
+            const int_t dz = JavaArithmetic::intAbs(JavaArithmetic::intSub(pz, z));
+            if (dx + dy + dz >= 17)
+                continue;
+
+            static const int_t offsets[6][3] = {
+                {-1, 0, 0}, {1, 0, 0}, {0, -1, 0},
+                {0, 1, 0}, {0, 0, -1}, {0, 0, 1}
+            };
+            for (const auto &offset : offsets)
+            {
+                const int_t nx = px + offset[0];
+                const int_t ny = py + offset[1];
+                const int_t nz = pz + offset[2];
+                const int_t neighborLight = getSavedLightValue(type, nx, ny, nz);
+                int_t neighborOpacity = getBlockLightOpacity(nx, ny, nz);
+                if (neighborOpacity == 0)
+                    neighborOpacity = 1;
+                const int_t propagated = expected - neighborOpacity;
+                if (neighborLight == propagated && writeIndex < static_cast<int_t>(lightUpdateBlockList.size()))
+                {
+                    lightUpdateBlockList[writeIndex++] = (nx - x + 32)
+                        | ((ny - y + 32) << 6)
+                        | ((nz - z + 32) << 12)
+                        | (propagated << 18);
+                }
+            }
+        }
+        readIndex = 0;
+    }
+
+    while (readIndex < writeIndex)
+    {
+        const int_t packed = lightUpdateBlockList[readIndex++];
+        const int_t px = (packed & 63) - 32 + x;
+        const int_t py = ((packed >> 6) & 63) - 32 + y;
+        const int_t pz = ((packed >> 12) & 63) - 32 + z;
+        const int_t current = getSavedLightValue(type, px, py, pz);
+        blockId = getBlockId(px, py, pz);
+        opacity = getBlockLightOpacity(px, py, pz);
+        if (opacity == 0)
+            opacity = 1;
+
+        const int_t target = type == EnumSkyBlock::Sky
+            ? computeSkyLightValue(current, px, py, pz, blockId, opacity)
+            : computeBlockLightValue(current, px, py, pz, blockId, opacity);
+        if (target == current)
+            continue;
+
+        setLightValue(type, px, py, pz, target);
+        if (target <= current)
+            continue;
+
+        const int_t dx = JavaArithmetic::intAbs(JavaArithmetic::intSub(px, x));
+        const int_t dy = JavaArithmetic::intAbs(JavaArithmetic::intSub(py, y));
+        const int_t dz = JavaArithmetic::intAbs(JavaArithmetic::intSub(pz, z));
+        if (dx + dy + dz >= 17 || writeIndex >= static_cast<int_t>(lightUpdateBlockList.size()) - 6)
+            continue;
+
+        static const int_t offsets[6][3] = {
+            {-1, 0, 0}, {1, 0, 0}, {0, -1, 0},
+            {0, 1, 0}, {0, 0, -1}, {0, 0, 1}
+        };
+        for (const auto &offset : offsets)
+        {
+            const int_t nx = px + offset[0];
+            const int_t ny = py + offset[1];
+            const int_t nz = pz + offset[2];
+            if (getSavedLightValue(type, nx, ny, nz) < target)
+            {
+                lightUpdateBlockList[writeIndex++] = (nx - x + 32)
+                    | ((ny - y + 32) << 6)
+                    | ((nz - z + 32) << 12);
+            }
+        }
+    }
+#endif
+}
+
+void World::scheduleLightingUpdate(EnumSkyBlock* enumSkyBlock, int minX, int minY, int minZ, int maxX, int maxY, int maxZ)
+{
+    scheduleLightingUpdate_do(enumSkyBlock, minX, minY, minZ, maxX, maxY, maxZ, true);
+}
+
+void World::scheduleLightingUpdate_do(EnumSkyBlock* enumSkyBlock, int minX, int minY, int minZ, int maxX, int maxY, int maxZ, bool flag)
+{
+#if PLATFORM_CONSOLE_LOW
+#if PLATFORM_FORCE_FULLBRIGHT_TERRAIN
+    // Terrain is rendered fullbright, so the recursive sky/block light flood-fill
+    // is pure wasted EE work and is the main multi-second hitch when a new chunk
+    // is generated. Skip queuing light updates entirely under this profile.
+    (void)enumSkyBlock; (void)minX; (void)minY; (void)minZ;
+    (void)maxX; (void)maxY; (void)maxZ; (void)flag;
+    return;
+#endif
+#endif
+    if (worldProvider->hasNoSky && enumSkyBlock == EnumSkyBlock::Sky)
+    {
+        return;
+    }
+
+    if (batchPopulationLightingUpdate(enumSkyBlock, minX, minY, minZ, maxX, maxY, maxZ))
+        return;
+
+#if PLATFORM_DSI
+    // A block the player just placed or broke: its light is settled now, in
+    // full, so the rebuild this edit already asks for (urgent lane) shows a
+    // torch's whole glow at once instead of growing over the next ticks.
+    if (markingFromPlayerEdit && minX == maxX && minY == maxY && minZ == maxZ)
+    {
+        dsiFloodLight(enumSkyBlock, minX, minY, minZ);
+        return;
+    }
+#endif
+    
+    lightingUpdatesScheduled++;
+    
+    struct CounterGuard
+    {
+        int_t &counter;
+        ~CounterGuard() { --counter; }
+    } counterGuard{lightingUpdatesScheduled};
+
+        if (lightingUpdatesScheduled == 50)
+        {
+            return;
+        }
+        
+        int midX = (maxX + minX) / 2;
+        int midZ = (maxZ + minZ) / 2;
+        
+        if (!blockExists(midX, 64, midZ))
+        {
+            return;
+        }
+        
+        if (getChunkFromBlockCoords(midX, midZ)->isEmptyChunk())
+        {
+            return;
+        }
+        
+        queueLightingJob(enumSkyBlock, minX, minY, minZ, maxX, maxY, maxZ, flag);
+}
+
+void World::queueLightingJob(EnumSkyBlock* enumSkyBlock, int minX, int minY, int minZ, int maxX, int maxY, int maxZ, bool flag)
+{
+        const int size = (int)lightingToUpdate.size();
+
+        // A single cell is the common case (neighbour propagation) and is
+        // answered by the cell set below instead of the tail scan; the scan
+        // stays for box jobs, which the set cannot represent.
+        const bool singleCell = minX == maxX && minY == maxY && minZ == maxZ;
+        const ulong_t cellKey = singleCell
+            ? LightingQueueCellSet::key(enumSkyBlock, minX, minY, minZ)
+            : 0;
+
+        if (flag && !singleCell)
+        {
+            int checkCount = PLATFORM_LIGHTING_MERGE_SCAN;
+            // PS2 probes a much wider recent tail than vanilla. Recursive light
+            // propagation tends to schedule overlapping neighbours close together,
+            // so this catches the duplicates without an O(queue) scan per block.
+            if (checkCount > size)
+                checkCount = size;
+            
+            for (int i = 0; i < checkCount; i++)
+            {
+                MetadataChunkBlock& metadataChunkBlock = lightingToUpdate[lightingToUpdate.size() - i - 1];
+                if (metadataChunkBlock.skyBlock == enumSkyBlock &&
+                    metadataChunkBlock.tryMerge(minX, minY, minZ, maxX, maxY, maxZ))
+                {
+                    return;
+                }
+            }
+        }
+        
+        if (size >= PLATFORM_LIGHTING_QUEUE_HARD_CAP)
+        {
+            // A saturated PS2 queue is already several seconds of propagation
+            // work. Do not spend the last heap on more stale jobs; nearby changes
+            // will be scheduled again as the backlog drains.
+            return;
+        }
+        // Inserted only once every early return above is behind us, so the set
+        // never claims a cell the queue does not hold.
+        if (singleCell && !lightingQueuedCells.insert(cellKey))
+            return;
+        lightingToUpdate.emplace_back(enumSkyBlock, minX, minY, minZ, maxX, maxY, maxZ);
+
+        const int MAX_UPDATES = 1000000;
+        if (lightingToUpdate.size() > MAX_UPDATES)
+        {
+            // Logging here would be too noisy; clearing the queue matches the original abort behavior.
+            lightingToUpdate.clear();
+            lightingQueuedCells.clear();
+        }
+}
+
+void World::calculateInitialSkylight()
+{
+    int i = calculateSkylightSubtracted(1.0f);
+    if (i != skylightSubtracted)
+    {
+        skylightSubtracted = i;
+    }
+}
+
+void World::setAllowedMobSpawns(bool hostile, bool peaceful)
+{
+    spawnHostileMobs = hostile;
+    spawnPeacefulMobs = peaceful;
+}
+
+void World::setNaturalMobSpawningEnabled(bool enabled)
+{
+    naturalMobSpawningEnabled = enabled;
+}
+
+void World::setAllowedSpawnTypes(bool hostile, bool peaceful)
+{
+    setAllowedMobSpawns(hostile, peaceful);
+}
+
+
+void World::tick()
+{
+    MC_ACTIVITY("world: tick");
+    if (worldInfo != nullptr && worldInfo->isHardcoreModeEnabled() && difficultySetting < 3)
+        difficultySetting = 3;
+
+    if (worldProvider != nullptr && worldProvider->worldChunkMgr != nullptr)
+        worldProvider->worldChunkMgr->cleanupCache();
+
+#if PLATFORM_PROFILE_RENDER_PHASES
+    long_t platformPhaseStartNs = System::nanoTime();
+#endif
+    updateWeather();
+#if PLATFORM_PROFILE_RENDER_PHASES
+    platformProfileTickPhase("worldWeather", System::nanoTime() - platformPhaseStartNs);
+#endif
+
+    if (isAllPlayersFullyAsleep())
+    {
+        // Minecraft 1.2.5 no longer performs the Beta sleep-spawn pass here.
+        // Sleeping advances directly to the next day and wakes every player.
+        const long_t nextDay = JavaArithmetic::longAdd(worldInfo->getWorldTime(), 24000LL);
+        worldInfo->setWorldTime(nextDay - nextDay % 24000LL);
+        wakeUpAllPlayers();
+    }
+
+#if !PLATFORM_SKIP_MOB_SPAWNING
+    if (naturalMobSpawningEnabled)
+    {
+#if PLATFORM_PROFILE_RENDER_PHASES
+        platformPhaseStartNs = System::nanoTime();
+#endif
+#if PLATFORM_PROFILE_STREAMING && MC_LOG_LEVEL >= 2
+        const long_t mobSpawnStartNs = System::nanoTime();
+#endif
+        // 1.2.5 attempts hostile spawns every tick but passive/animal spawning only
+        // every 400 world ticks. The Beta path called peaceful spawning every tick.
+#if PLATFORM_DSI
+        // The peaceful interval is kept by SpawnerAnimals itself on DSi
+        // (DSI_PEACEFUL_SPAWN_INTERVAL_TICKS): a worldTime % 400 filter here
+        // was locked to its 8-tick phase and could block every attempt.
+        const bool spawnPeacefulThisTick = spawnPeacefulMobs;
+#else
+        const bool spawnPeacefulThisTick = spawnPeacefulMobs && (worldInfo->getWorldTime() % 400LL == 0LL);
+#endif
+        SpawnerAnimals::performSpawning(this, spawnHostileMobs, spawnPeacefulThisTick);
+#if PLATFORM_PROFILE_STREAMING && MC_LOG_LEVEL >= 2
+        platformProfileMobSpawn(System::nanoTime() - mobSpawnStartNs);
+#endif
+#if PLATFORM_PROFILE_RENDER_PHASES
+        platformProfileTickPhase("mobSpawn", System::nanoTime() - platformPhaseStartNs);
+#endif
+    }
+#endif
+
+#if PLATFORM_PROFILE_RENDER_PHASES && PLATFORM_DSI
+    // The generation/populate/save drains run inside this call, and nothing
+    // measured it: DSi worldTick spikes of 0.5-0.9 s showed every sub-phase
+    // around it at 0-1 ms.
+    platformPhaseStartNs = System::nanoTime();
+#endif
+    chunkProvider->unload100OldestChunks();
+#if PLATFORM_PROFILE_RENDER_PHASES && PLATFORM_DSI
+    platformProfileTickPhase("chunkDrain", System::nanoTime() - platformPhaseStartNs);
+    platformPhaseStartNs = System::nanoTime();
+#endif
+
+    int i = calculateSkylightSubtracted(1.0f);
+    if (i != skylightSubtracted)
+    {
+        skylightSubtracted = i;
+#if !PLATFORM_DSI
+        // DSi: no section is rebuilt for the time of day. A mesh bakes the
+        // (sky, block) light cell of each colour, not the darkened value, and
+        // is recoloured in place when the lightmap table moves
+        // (dsiRelightCompiledMesh()); this used to queue a full rebuild of
+        // every section that had read a light value, at each of the eleven
+        // steps of a dusk or a dawn.
+        for (size_t j = 0; j < worldAccesses.size(); j++)
+            worldAccesses[j]->updateAllRenderers();
+#endif
+    }
+#if PLATFORM_PROFILE_RENDER_PHASES && PLATFORM_DSI
+    platformProfileTickPhase("skylight", System::nanoTime() - platformPhaseStartNs);
+#endif
+
+    const long_t time = JavaArithmetic::longAdd(worldInfo->getWorldTime(), 1LL);
+#if !PLATFORM_DISABLE_RUNTIME_AUTOSAVE
+    // autosavePeriod is PLATFORM_AUTOSAVE_PERIOD_TICKS. Keep the platform I/O
+    // policy while preserving the vanilla point in the world-tick sequence.
+    if (time % (long)autosavePeriod == 0LL)
+    {
+#if PLATFORM_RUNTIME_AUTOSAVE_LEVEL_DATA
+        saveWorld(false, nullptr);
+#else
+        chunkProvider->saveChunks(false, nullptr);
+#endif
+    }
+#else
+    (void)autosavePeriod;
+#endif
+
+    worldInfo->setWorldTime(time);
+#if PLATFORM_PROFILE_RENDER_PHASES
+    platformPhaseStartNs = System::nanoTime();
+#endif
+#if PLATFORM_PROFILE_STREAMING && MC_LOG_LEVEL >= 2
+#if PLATFORM_PC_LEGACY && PC_LEGACY_TICK_SCHEDULER
+    platformProfileTickQueue((long long)(pcLegacyTickScheduler != nullptr ? pcLegacyTickScheduler->size() : 0));
+#else
+    platformProfileTickQueue((long long)scheduledTickTreeSet.size());
+#endif
+    const long_t tickUpdatesStartNs = System::nanoTime();
+#endif
+    TickUpdates(false);
+#if PLATFORM_PROFILE_STREAMING && MC_LOG_LEVEL >= 2
+    platformProfileTickUpdates(System::nanoTime() - tickUpdatesStartNs);
+#endif
+#if PLATFORM_PROFILE_RENDER_PHASES
+    platformProfileTickPhase("blockUpdates", System::nanoTime() - platformPhaseStartNs);
+    platformPhaseStartNs = System::nanoTime();
+#endif
+    updateBlocksAndPlayCaveSounds();
+#if PLATFORM_PROFILE_RENDER_PHASES
+    platformProfileTickPhase("randomBlocks", System::nanoTime() - platformPhaseStartNs);
+#endif
+
+    // Vanilla 1.2.5 updates villages after scheduled/random block ticks.
+    if (villageCollectionObj != nullptr && !multiplayerWorld)
+        villageCollectionObj->tick();
+    if (villageSiegeObj != nullptr && !multiplayerWorld)
+        villageSiegeObj->tick();
+}
+
+void World::calculateInitialWeather()
+{
+    if (worldInfo->getRaining())
+    {
+        rainingStrength = 1.0f;
+        if (worldInfo->getThundering())
+            thunderingStrength = 1.0f;
+    }
+}
+
+void World::initializeWeatherStrengths()
+{
+    calculateInitialWeather();
+}
+
+void World::updateWeather()
+{
+    if (worldProvider->hasNoSky)
+    {
+        return;
+    }
+    
+    if (field_27172_i > 0)
+    {
+        --field_27172_i;
+    }
+    
+    int thunderTimeValue = worldInfo->getThunderTime();
+    if (thunderTimeValue <= 0)
+    {
+        if (worldInfo->getThundering())
+        {
+            worldInfo->setThunderTime(rand.nextInt(12000) + 3600);
+        }
+        else
+        {
+            worldInfo->setThunderTime(rand.nextInt(0x29040) + 12000);
+        }
+    }
+    else
+    {
+        thunderTimeValue--;
+        worldInfo->setThunderTime(thunderTimeValue);
+        if (thunderTimeValue <= 0)
+        {
+            worldInfo->setThundering(!worldInfo->getThundering());
+        }
+    }
+    
+    int rainTime = worldInfo->getRainTime();
+    if (rainTime <= 0)
+    {
+        if (worldInfo->getRaining())
+        {
+            worldInfo->setRainTime(rand.nextInt(12000) + 12000);
+        }
+        else
+        {
+            worldInfo->setRainTime(rand.nextInt(0x29040) + 12000);
+        }
+    }
+    else
+    {
+        rainTime--;
+        worldInfo->setRainTime(rainTime);
+        if (rainTime <= 0)
+        {
+            worldInfo->setRaining(!worldInfo->getRaining());
+        }
+    }
+    
+    prevRainingStrength = rainingStrength;
+    if (worldInfo->getRaining())
+    {
+        rainingStrength = (float)((double)rainingStrength + 0.01);
+    }
+    else
+    {
+        rainingStrength = (float)((double)rainingStrength - 0.01);
+    }
+    
+    if (rainingStrength < 0.0f)
+    {
+        rainingStrength = 0.0f;
+    }
+    if (rainingStrength > 1.0f)
+    {
+        rainingStrength = 1.0f;
+    }
+    
+    prevThunderingStrength = thunderingStrength;
+    if (worldInfo->getThundering())
+    {
+        thunderingStrength = (float)((double)thunderingStrength + 0.01);
+    }
+    else
+    {
+        thunderingStrength = (float)((double)thunderingStrength - 0.01);
+    }
+    
+    if (thunderingStrength < 0.0f)
+    {
+        thunderingStrength = 0.0f;
+    }
+    if (thunderingStrength > 1.0f)
+    {
+        thunderingStrength = 1.0f;
+    }
+}
+
+void World::clearWeather()
+{
+    worldInfo->setRainTime(0);
+    worldInfo->setRaining(false);
+    worldInfo->setThunderTime(0);
+    worldInfo->setThundering(false);
+}
+
+void World::stopPrecipitation()
+{
+    clearWeather();
+}
+
+void World::func_48461_r()
+{
+    const int_t range = PLATFORM_RANDOM_TICK_CHUNK_RADIUS;
+
+#if PLATFORM_CACHE_RANDOM_TICK_CHUNKS
+    bool rebuildChunkSelection = !positionsToUpdateCacheValid;
+    std::size_t playerChunkIndex = 0;
+    if (!rebuildChunkSelection)
+    {
+        for (EntityPlayer *player : playerEntities)
+        {
+            if (player == nullptr)
+                continue;
+
+            const int_t chunkX = MathHelper::floor_double(player->posX * 0.0625);
+            const int_t chunkZ = MathHelper::floor_double(player->posZ * 0.0625);
+            const std::uint64_t key = packChunkCoordKey(chunkX, chunkZ);
+            if (playerChunkIndex >= positionsToUpdatePlayerChunkKeys.size() ||
+                positionsToUpdatePlayerChunkKeys[playerChunkIndex] != key)
+            {
+                rebuildChunkSelection = true;
+                break;
+            }
+            ++playerChunkIndex;
+        }
+
+        if (!rebuildChunkSelection && playerChunkIndex != positionsToUpdatePlayerChunkKeys.size())
+            rebuildChunkSelection = true;
+    }
+
+    if (rebuildChunkSelection)
+    {
+        positionsToUpdate.clear();
+        positionsToUpdatePlayerChunkKeys.clear();
+
+        for (EntityPlayer *player : playerEntities)
+        {
+            if (player == nullptr)
+                continue;
+
+            const int_t chunkX = MathHelper::floor_double(player->posX * 0.0625);
+            const int_t chunkZ = MathHelper::floor_double(player->posZ * 0.0625);
+            positionsToUpdatePlayerChunkKeys.push_back(packChunkCoordKey(chunkX, chunkZ));
+            for (int_t dx = -range; dx <= range; ++dx)
+                for (int_t dz = -range; dz <= range; ++dz)
+                    positionsToUpdate.add(ChunkCoordIntPair(JavaArithmetic::intAdd(chunkX, dx), JavaArithmetic::intAdd(chunkZ, dz)));
+        }
+
+        std::vector<ChunkCoordIntPair> rebuiltOrder = positionsToUpdate.valuesInIterationOrder();
+        positionsToUpdateOrder.swap(rebuiltOrder);
+        positionsToUpdateCacheValid = true;
+    }
+#else
+    positionsToUpdate.clear();
+    for (EntityPlayer *player : playerEntities)
+    {
+        if (player == nullptr)
+            continue;
+        const int_t chunkX = MathHelper::floor_double(player->posX * 0.0625);
+        const int_t chunkZ = MathHelper::floor_double(player->posZ * 0.0625);
+        for (int_t dx = -range; dx <= range; ++dx)
+            for (int_t dz = -range; dz <= range; ++dz)
+                positionsToUpdate.add(ChunkCoordIntPair(JavaArithmetic::intAdd(chunkX, dx), JavaArithmetic::intAdd(chunkZ, dz)));
+    }
+#endif
+
+    if (soundCounter > 0)
+        --soundCounter;
+
+    // Vanilla 1.2.5 probes one random block near a random player each tick so
+    // local lighting changes do not wait for an unrelated block update.
+    // PLATFORM_AMBIENT_RELIGHT_PROBE_INTERVAL_TICKS widens that cadence on
+    // platforms where the rare attempt that actually finds a change pays for
+    // a full WorldRenderer rebuild -- see its own comment (DsiWorldTuning.h)
+    // for why. 1 (every platform but DSi) keeps vanilla's own every-tick
+    // cadence exactly, via the `== 0` below always being true.
+    if (++ambientRelightProbeCounter >= PLATFORM_AMBIENT_RELIGHT_PROBE_INTERVAL_TICKS)
+    {
+        ambientRelightProbeCounter = 0;
+        if (!playerEntities.empty())
+        {
+            EntityPlayer *player = playerEntities[(std::size_t)rand.nextInt((int_t)playerEntities.size())];
+            if (player != nullptr)
+            {
+                const int_t x = JavaArithmetic::intSub(JavaArithmetic::intAdd(MathHelper::floor_double(player->posX), rand.nextInt(11)), 5);
+                const int_t y = JavaArithmetic::intSub(JavaArithmetic::intAdd(MathHelper::floor_double(player->posY), rand.nextInt(11)), 5);
+                const int_t z = JavaArithmetic::intSub(JavaArithmetic::intAdd(MathHelper::floor_double(player->posZ), rand.nextInt(11)), 5);
+                updateAllLightTypes(x, y, z);
+            }
+        }
+    }
+}
+
+void World::func_48458_a(int_t chunkOriginX, int_t chunkOriginZ, Chunk *chunk)
+{
+    if (chunk == nullptr)
+        return;
+
+    chunk->updateSkylight();
+
+    if (soundCounter == 0)
+    {
+        updateLCG = JavaArithmetic::intFromBits(
+            static_cast<uint_t>(updateLCG) * 3u + static_cast<uint_t>(UPDATE_LCG_INCREMENT));
+        const int_t randomBits = JavaArithmetic::intShr(updateLCG, 2);
+        int_t localX = randomBits & 15;
+        int_t localZ = JavaArithmetic::intShr(randomBits, 8) & 15;
+        const int_t localY = JavaArithmetic::intShr(randomBits, 16) & 127;
+        const int_t blockId = chunk->getBlockID(localX, localY, localZ);
+        localX = JavaArithmetic::intAdd(localX, chunkOriginX);
+        localZ = JavaArithmetic::intAdd(localZ, chunkOriginZ);
+
+        if (blockId == 0 &&
+            getFullBlockLightValue(localX, localY, localZ) <= rand.nextInt(8) &&
+            getSavedLightValue(EnumSkyBlock::Sky, localX, localY, localZ) <= 0)
+        {
+            EntityPlayer *player = getClosestPlayer((double)localX + 0.5, (double)localY + 0.5,
+                                                    (double)localZ + 0.5, 8.0);
+            if (player != nullptr &&
+                player->getDistanceSq((double)localX + 0.5, (double)localY + 0.5,
+                                      (double)localZ + 0.5) > 4.0)
+            {
+                playSoundEffect((double)localX + 0.5, (double)localY + 0.5, (double)localZ + 0.5,
+                                "ambient.cave.cave", 0.7f, 0.8f + rand.nextFloat() * 0.2f);
+                soundCounter = rand.nextInt(12000) + 6000;
+            }
+        }
+    }
+
+    chunk->enqueueRelightChecks();
+}
+
+void World::updateBlocksAndPlayCaveSounds()
+{
+    func_48461_r();
+
+#if PLATFORM_CACHE_RANDOM_TICK_CHUNKS
+    const size_t totalChunks = positionsToUpdateOrder.size();
+#else
+    static std::vector<std::uint64_t> s_tickOrder;
+    s_tickOrder.clear();
+    for (const ChunkCoordIntPair &pair : positionsToUpdate.valuesInIterationOrder())
+        s_tickOrder.push_back(packChunkCoordKey(pair.chunkXPos, pair.chunkZPos));
+
+    const size_t totalChunks = s_tickOrder.size();
+#endif
+    if (totalChunks == 0)
+        return;
+
+    // How many of them this tick. Full desktop visits all of them; low-CPU
+    // profiles can take a rotating slice so the phase cost is spread out.
+    size_t visitCount = totalChunks;
+#if PLATFORM_RANDOM_TICK_CHUNKS_PER_TICK > 0
+    if (totalChunks > (size_t)PLATFORM_RANDOM_TICK_CHUNKS_PER_TICK)
+        visitCount = (size_t)PLATFORM_RANDOM_TICK_CHUNKS_PER_TICK;
+#endif
+
+    static size_t s_tickCursor = 0;
+    if (s_tickCursor >= totalChunks)
+        s_tickCursor = 0;
+
+    // Visiting fewer chunks must not slow the world down.
+    //
+    // The round-robin exists to spread the PER-CHUNK overhead -- the cave-sound
+    // light probe, the snow branch's precipitation/temperature checks, the
+    // chunk lookup itself -- which is paid once per chunk visited. The random
+    // BLOCK ticks are different: they drive grass spread, crop and sapling
+    // growth, leaf decay and fluid flow, and cutting their count by 25/N would
+    // slow all of that by the same factor.
+    //
+    // So scale the per-visit count by exactly the rotation factor. Total random
+    // ticks issued per world tick is then identical to visiting every chunk
+    // (25 chunks x 8 == 5 chunks x 40), only concentrated in the slice being
+    // visited -- which is fine, because their positions are random within the
+    // chunk either way. On PC visitCount == totalChunks, so the factor is 1 and
+    // nothing changes.
+    const size_t randomTickScale = (totalChunks + visitCount - 1) / visitCount;
+
+#if PLATFORM_RANDOM_TICK_PROFILE_INTERVAL > 0
+    // Per-branch attribution. slowTick can only ever name the whole phase, so a
+    // 180ms "randomBlocks" tick gave no way to tell the cave-sound probe from
+    // the snow/ice branch from the block updateTicks. Each accumulator is this
+    // tick's total for one branch; the statics hold the worst tick in the
+    // window. If System::nanoTime is dead on this hardware every figure reads
+    // 0.0 -- that is a clock problem, not a "nothing costs anything" result.
+    long long profSoundNs = 0;
+    long long profSnowNs = 0;
+    long long profTicksNs = 0;
+    long long profMark = 0;
+    static long long s_profSoundMaxNs = 0;
+    static long long s_profSnowMaxNs = 0;
+    static long long s_profTicksMaxNs = 0;
+    static int s_profTicksSeen = 0;
+#endif
+
+    for (size_t visited = 0; visited < visitCount; visited++)
+    {
+        const size_t tickIndex = (s_tickCursor + visited) % totalChunks;
+#if PLATFORM_CACHE_RANDOM_TICK_CHUNKS
+        const ChunkCoordIntPair &pair = positionsToUpdateOrder[tickIndex];
+        const int_t pairChunkX = pair.chunkXPos;
+        const int_t pairChunkZ = pair.chunkZPos;
+#else
+        const std::uint64_t chunkKey = s_tickOrder[tickIndex];
+        const int_t pairChunkX = unpackChunkCoordX(chunkKey);
+        const int_t pairChunkZ = unpackChunkCoordZ(chunkKey);
+#endif
+        int chunkX = JavaArithmetic::intMul(pairChunkX, 16);
+        int chunkZ = JavaArithmetic::intMul(pairChunkZ, 16);
+#if PLATFORM_BOUNDED_WORLD
+        // These random ticks (cave sounds, snow, lightning) are cosmetic. Calling
+        // getChunkFromChunkCoords() on a missing chunk GENERATES it, so this scan
+        // force-generates the whole area every tick -- the multi-second worldTick
+        // stall when entering new terrain, and unbounded growth against a fixed
+        // chunk budget. Only tick resident chunks and let the chunk mesher drive
+        // generation (spread one section per frame).
+        if (!chunkProvider->chunkExists(pairChunkX, pairChunkZ))
+            continue;
+#endif
+        Chunk* chunk = getChunkFromChunkCoords(pairChunkX, pairChunkZ);
+        func_48458_a(chunkX, chunkZ, chunk);
+
+
+        if (rand.nextInt(0x186a0) == 0 && isRaining() && isThundering())
+        {
+            updateLCG = JavaArithmetic::intFromBits(static_cast<uint_t>(updateLCG) * 3u + static_cast<uint_t>(UPDATE_LCG_INCREMENT));
+            int randValue = JavaArithmetic::intShr(updateLCG, 2);
+            const int_t lightningX = JavaArithmetic::intAdd(chunkX, randValue & 0xf);
+            const int_t lightningZ = JavaArithmetic::intAdd(chunkZ, JavaArithmetic::intShr(randValue, 8) & 0xf);
+            int lightningY = getPrecipitationHeight(lightningX, lightningZ);
+
+            if (canLightningStrikeAt(lightningX, lightningY, lightningZ))
+            {
+                addWeatherEffect(new EntityLightningBolt(this, lightningX, lightningY, lightningZ));
+                field_27172_i = 2;
+            }
+        }
+        
+        if (rand.nextInt(16) == 0)
+        {
+#if PLATFORM_RANDOM_TICK_PROFILE_INTERVAL > 0
+            profMark = System::nanoTime();
+#endif
+            updateLCG = JavaArithmetic::intFromBits(static_cast<uint_t>(updateLCG) * 3u + static_cast<uint_t>(UPDATE_LCG_INCREMENT));
+            int randValue = JavaArithmetic::intShr(updateLCG, 2);
+            int snowX = randValue & 0xf;
+            int snowZ = JavaArithmetic::intShr(randValue, 8) & 0xf;
+            const int_t worldX = JavaArithmetic::intAdd(snowX, chunkX);
+            const int_t worldZ = JavaArithmetic::intAdd(snowZ, chunkZ);
+            const int_t snowY = getPrecipitationHeight(worldX, worldZ);
+
+            const int_t belowSnowY = JavaArithmetic::intSub(snowY, 1);
+            if (isBlockHydratedIndirectly(worldX, belowSnowY, worldZ))
+                setBlockWithNotify(worldX, belowSnowY, worldZ, Block::ice->blockID);
+
+            if (isRaining() && canSnowAt(worldX, snowY, worldZ))
+                setBlockWithNotify(worldX, snowY, worldZ, Block::snow->blockID);
+#if PLATFORM_RANDOM_TICK_PROFILE_INTERVAL > 0
+            profSnowNs += System::nanoTime() - profMark;
+#endif
+        }
+
+#if PLATFORM_RANDOM_TICK_PROFILE_INTERVAL > 0
+        profMark = System::nanoTime();
+#endif
+        ExtendedBlockStorage **storage = chunk->getBlockStorageArray();
+        auto tickRandomBlock = [&](ExtendedBlockStorage *section)
+        {
+            updateLCG = JavaArithmetic::intFromBits(
+                static_cast<uint_t>(updateLCG) * 3u + static_cast<uint_t>(UPDATE_LCG_INCREMENT));
+            int_t randValue = JavaArithmetic::intShr(updateLCG, 2);
+            int_t tickX = randValue & 0xf;
+            int_t tickZ = JavaArithmetic::intShr(randValue, 8) & 0xf;
+            int_t tickY = JavaArithmetic::intShr(randValue, 16) & 0xf;
+            int_t tickBlockId = section->getExtBlockID(tickX, tickY, tickZ);
+
+            if (tickBlockId > 0 && tickBlockId < Block::BLOCK_REGISTRY_SIZE)
+            {
+                Block *block = Block::blocksList[tickBlockId];
+                if (block != nullptr && Block::tickOnLoad[tickBlockId])
+                {
+                    block->updateTick(this,
+                        JavaArithmetic::intAdd(tickX, chunkX),
+                        JavaArithmetic::intAdd(tickY, section->getYLocation()),
+                        JavaArithmetic::intAdd(tickZ, chunkZ),
+                        rand);
+                }
+            }
+        };
+
+#if PLATFORM_RANDOM_BLOCK_TICKS_PER_CHUNK > 0
+        ExtendedBlockStorage *tickableSections[Chunk::SECTION_COUNT];
+        int_t tickableSectionCount = 0;
+        for (int_t sectionIndex = 0; sectionIndex < Chunk::SECTION_COUNT; ++sectionIndex)
+        {
+            ExtendedBlockStorage *section = storage[sectionIndex];
+            if (section == nullptr || !section->getNeedsRandomTick())
+                continue;
+            tickableSections[tickableSectionCount++] = section;
+        }
+
+        if (tickableSectionCount > 0)
+        {
+#if PLATFORM_DSI
+            // The Nether has no crops, grass or leaves: what random-ticks there
+            // is lava (a rare fire-spread probe), so a quarter of the probes
+            // are enough. They were ~5 ms of a frame (log 4b0f04b0).
+            int_t attempts = (int_t)(PLATFORM_RANDOM_BLOCK_TICKS_PER_CHUNK * randomTickScale);
+            if (worldProvider != nullptr && worldProvider->isHellWorld)
+                attempts = (attempts + 3) >> 2;
+#else
+            const int_t attempts = (int_t)(PLATFORM_RANDOM_BLOCK_TICKS_PER_CHUNK * randomTickScale);
+#endif
+            const int_t sectionStart = (int_t)((s_tickCursor + visited) % (size_t)tickableSectionCount);
+            for (int_t attempt = 0; attempt < attempts; ++attempt)
+            {
+                const int_t sectionOffset = attempt % tickableSectionCount;
+                tickRandomBlock(tickableSections[(sectionStart + sectionOffset) % tickableSectionCount]);
+            }
+        }
+#else
+        for (int_t sectionIndex = 0; sectionIndex < Chunk::SECTION_COUNT; ++sectionIndex)
+        {
+            ExtendedBlockStorage *section = storage[sectionIndex];
+            if (section == nullptr || !section->getNeedsRandomTick())
+                continue;
+
+            // Minecraft 1.2.5 performs exactly three random block probes per
+            // tickable 16x16x16 section. Console builds rotate the active chunk
+            // set to spread fixed per-chunk work, so preserve the same long-term
+            // tick rate by applying the existing visit rotation factor here.
+            const int_t attempts = (int_t)(3 * randomTickScale);
+            for (int_t attempt = 0; attempt < attempts; ++attempt)
+            {
+                tickRandomBlock(section);
+            }
+        }
+#endif
+#if PLATFORM_RANDOM_TICK_PROFILE_INTERVAL > 0
+        profTicksNs += System::nanoTime() - profMark;
+#endif
+    }
+
+    s_tickCursor = (s_tickCursor + visitCount) % totalChunks;
+
+#if PLATFORM_RANDOM_TICK_PROFILE_INTERVAL > 0
+    if (profSoundNs > s_profSoundMaxNs) s_profSoundMaxNs = profSoundNs;
+    if (profSnowNs  > s_profSnowMaxNs)  s_profSnowMaxNs  = profSnowNs;
+    if (profTicksNs > s_profTicksMaxNs) s_profTicksMaxNs = profTicksNs;
+
+    if (++s_profTicksSeen >= PLATFORM_RANDOM_TICK_PROFILE_INTERVAL)
+    {
+        MC_LOG_DEBUG("world", "randomBlocks worst tick over %d: sound=%.1fms snow=%.1fms ticks=%.1fms"
+               " | chunks=%d/%d\n",
+               (int)PLATFORM_RANDOM_TICK_PROFILE_INTERVAL,
+               (double)s_profSoundMaxNs / 1000000.0,
+               (double)s_profSnowMaxNs  / 1000000.0,
+               (double)s_profTicksMaxNs / 1000000.0,
+               (int)visitCount, (int)totalChunks);
+        s_profSoundMaxNs = s_profSnowMaxNs = s_profTicksMaxNs = 0;
+        s_profTicksSeen = 0;
+    }
+#endif
+}
+
+bool World::TickUpdates(bool flag)
+{
+#if PLATFORM_PC_LEGACY && PC_LEGACY_TICK_SCHEDULER
+    int size = pcLegacyTickScheduler != nullptr ? static_cast<int>(pcLegacyTickScheduler->size()) : 0;
+#else
+    int size = scheduledTickTreeSet.size();
+    if (size != scheduledTickSet.size())
+    {
+        throw std::runtime_error("TickNextTick list out of synch");
+    }
+#endif
+
+    if (size > PLATFORM_MAX_SCHEDULED_TICK_UPDATES)
+    {
+        size = PLATFORM_MAX_SCHEDULED_TICK_UPDATES;
+    }
+
+    // Wall-clock complement to the entry-count cap above -- see
+    // PLATFORM_TICK_UPDATES_BUDGET_US's own comment (DsiWorldTuning.h) for the
+    // real-hardware "worldTick" spikes (174-821ms) that showed the count cap
+    // alone doesn't bound this call's actual cost, since Block::updateTick()
+    // (fluid flow, redstone) varies wildly in cost per entry. Checked once per
+    // iteration rather than in a fixed stride: each updateTick() call is
+    // already real, variable work, so there is no fast inner loop here to
+    // keep this check from dominating, unlike e.g. a per-voxel scan.
+    const uint64_t budgetStartUs = PLATFORM_TICK_UPDATES_BUDGET_US > 0
+        ? PlatformCompat::getMonotonicMicros()
+        : 0;
+
+    for (int j = 0; j < size; j++)
+    {
+#if PLATFORM_PC_LEGACY && PC_LEGACY_TICK_SCHEDULER
+        NextTickListEntry *entry = pcLegacyTickScheduler->popNext(worldInfo->getWorldTime(), flag);
+        if (entry == nullptr)
+            break;
+#else
+        auto it = scheduledTickTreeSet.begin();
+        NextTickListEntry* entry = *it;
+
+        if (!flag && entry->scheduledTime > worldInfo->getWorldTime())
+        {
+            break;
+        }
+
+        scheduledTickTreeSet.erase(it);
+        scheduledTickSet.erase(entry);
+#endif
+
+        const int RANGE = 8;
+        if (!checkChunksExist(JavaArithmetic::intSub(entry->xCoord, RANGE),
+                              JavaArithmetic::intSub(entry->yCoord, RANGE),
+                              JavaArithmetic::intSub(entry->zCoord, RANGE),
+                              JavaArithmetic::intAdd(entry->xCoord, RANGE),
+                              JavaArithmetic::intAdd(entry->yCoord, RANGE),
+                              JavaArithmetic::intAdd(entry->zCoord, RANGE)))
+        {
+            delete entry;
+            // Same budget check as below -- continue skips past it otherwise,
+            // and a long run of stale entries whose chunks unloaded (cheap
+            // per check, but size can be up to PLATFORM_MAX_SCHEDULED_TICK_
+            // UPDATES of them) deserves the same wall-clock ceiling as the
+            // real updateTick() path.
+            if (PLATFORM_TICK_UPDATES_BUDGET_US > 0)
+            {
+                const uint64_t nowUs = PlatformCompat::getMonotonicMicros();
+                if (nowUs > budgetStartUs && nowUs - budgetStartUs >= (uint64_t)PLATFORM_TICK_UPDATES_BUDGET_US)
+                    break;
+            }
+            continue;
+        }
+
+        int blockId = getBlockId(entry->xCoord, entry->yCoord, entry->zCoord);
+        if (blockId == entry->blockID && blockId > 0)
+        {
+            Block::blocksList[blockId]->updateTick(this, entry->xCoord, entry->yCoord, entry->zCoord, rand);
+        }
+        delete entry;
+
+        if (PLATFORM_TICK_UPDATES_BUDGET_US > 0)
+        {
+            const uint64_t nowUs = PlatformCompat::getMonotonicMicros();
+            if (nowUs > budgetStartUs && nowUs - budgetStartUs >= (uint64_t)PLATFORM_TICK_UPDATES_BUDGET_US)
+                break;
+        }
+    }
+
+#if PLATFORM_PC_LEGACY && PC_LEGACY_TICK_SCHEDULER
+    return pcLegacyTickScheduler != nullptr && !pcLegacyTickScheduler->empty();
+#else
+    return scheduledTickTreeSet.size() != 0;
+#endif
+}
+
+bool World::tickUpdates(bool flag)
+{
+    return TickUpdates(flag);
+}
+
+void World::tickBlocksAndAmbiance()
+{
+    updateBlocksAndPlayCaveSounds();
+}
+
+void World::dropOldChunks()
+{
+    if (chunkProvider == nullptr)
+        return;
+    while (chunkProvider->unload100OldestChunks())
+    {
+    }
+}
+
+void World::randomDisplayUpdates(int x, int y, int z)
+{
+#if PLATFORM_SKIP_WORLD_PARTICLES
+    // The only thing randomDisplayTick produces is particles — torch flames,
+    // lava drips, smoke, portal sparkles. With particles skipped this loop runs
+    // 1000 iterations of 6 RNG calls plus a getBlockId chunk lookup and then
+    // throws every result away: measured as the 347ms `slowTick=randomDisplay`
+    // spike in the FRAME log, the single largest tick phase after populate.
+    // The particles knob was gating the spawn, not the search.
+    (void)x; (void)y; (void)z;
+    return;
+#else
+    const int RANGE = 16;
+#if PLATFORM_REUSE_RANDOM_DISPLAY_RNG
+    Random &random = randomDisplayRandom;
+#else
+    Random random;
+#endif
+
+#if PLATFORM_CACHE_RANDOM_DISPLAY_CHUNKS
+    // nextIntOffset(..., 16) stays within 15 blocks of the player, so all
+    // 1000 probes fit inside at most a 3x3 chunk window. Keep the vanilla RNG
+    // draws and particle density, but resolve each touched chunk only once.
+    const int_t centerChunkX = JavaArithmetic::intShr(x, 4);
+    const int_t centerChunkZ = JavaArithmetic::intShr(z, 4);
+    Chunk *nearbyChunks[3][3] = {};
+    bool nearbyChunkCached[3][3] = {};
+#endif
+
+    for (int l = 0; l < PLATFORM_RANDOM_DISPLAY_PROBES; l++)
+    {
+        int randX = rand.nextIntOffset(x, RANGE);
+        int randY = rand.nextIntOffset(y, RANGE);
+        int randZ = rand.nextIntOffset(z, RANGE);
+#if PLATFORM_CACHE_RANDOM_DISPLAY_CHUNKS
+        int blockId = 0;
+        if (randX >= -30000000 && randZ >= -30000000 && randX < 30000000 && randZ < 30000000 &&
+            randY >= 0 && randY < WorldHeight::HEIGHT)
+        {
+            const int_t chunkX = JavaArithmetic::intShr(randX, 4);
+            const int_t chunkZ = JavaArithmetic::intShr(randZ, 4);
+            const int_t cacheX = JavaArithmetic::intSub(chunkX, centerChunkX) + 1;
+            const int_t cacheZ = JavaArithmetic::intSub(chunkZ, centerChunkZ) + 1;
+
+            if (static_cast<uint_t>(cacheX) < 3u && static_cast<uint_t>(cacheZ) < 3u)
+            {
+                if (!nearbyChunkCached[cacheX][cacheZ])
+                {
+                    nearbyChunks[cacheX][cacheZ] = getChunkFromChunkCoords(chunkX, chunkZ);
+                    nearbyChunkCached[cacheX][cacheZ] = true;
+                }
+
+                blockId = nearbyChunks[cacheX][cacheZ]->getBlockID(randX & 0xf, randY, randZ & 0xf);
+            }
+            else
+            {
+                blockId = getBlockId(randX, randY, randZ);
+            }
+        }
+#else
+        int blockId = getBlockId(randX, randY, randZ);
+#endif
+
+        if (blockId == 0 && rand.nextInt(8) > randY && worldProvider->getWorldHasNoSky())
+        {
+            const float_t particleX = rand.nextFloat();
+            const float_t particleY = rand.nextFloat();
+            const float_t particleZ = rand.nextFloat();
+            spawnParticle("depthsuspend",
+                static_cast<double>(static_cast<float_t>(randX) + particleX),
+                static_cast<double>(static_cast<float_t>(randY) + particleY),
+                static_cast<double>(static_cast<float_t>(randZ) + particleZ),
+                0.0, 0.0, 0.0);
+        }
+        else if (blockId > 0)
+        {
+            Block::blocksList[blockId]->randomDisplayTick(this, randX, randY, randZ, random);
+        }
+    }
+#endif
+}
+
+std::vector<Entity*> &World::getEntitiesWithinAABBExcludingEntity(Entity* entity, AxisAlignedBB* aabb)
+{
+    entitiesWithinAABBExcludingEntity.clear();
+    
+    int minChunkX = MathHelper::floor_double((aabb->minX - 2.0) * 0.0625);
+    int maxChunkX = MathHelper::floor_double((aabb->maxX + 2.0) * 0.0625);
+    int minChunkZ = MathHelper::floor_double((aabb->minZ - 2.0) * 0.0625);
+    int maxChunkZ = MathHelper::floor_double((aabb->maxZ + 2.0) * 0.0625);
+    
+    for (int cx = minChunkX; cx <= maxChunkX; cx++)
+    {
+        for (int cz = minChunkZ; cz <= maxChunkZ; cz++)
+        {
+            Chunk *chunk = getChunkIfExists(cx, cz);
+            if (chunk != nullptr)
+                chunk->getEntitiesWithinAABBForEntity(entity, aabb, entitiesWithinAABBExcludingEntity);
+        }
+    }
+    
+    return entitiesWithinAABBExcludingEntity;
+}
+
+std::vector<Entity*> &World::getEntitiesWithinAABB(const std::type_info& classType, AxisAlignedBB* aabb)
+{
+    // Reuses a persistent member buffer instead of heap-allocating a fresh
+    // vector every call, same pattern as getEntitiesWithinAABBExcludingEntity()
+    // right above (entitiesWithinAABB itself was already declared in World.h,
+    // just never actually wired up). Called from ~15 sites throughout AI code
+    // (EntityAI*.cpp target/mate/avoid searches, EntityAnimal.cpp breeding,
+    // Village.cpp population counts, ...), most of them once per active
+    // mob per AI-decision tick -- every call was its own allocation. Safe to
+    // share one buffer across calls: every caller either reads the result
+    // immediately within its own local scope (copies what it needs out, or
+    // just reads .size()) before this function could be called again, the
+    // same assumption the sibling function above already relies on.
+    entitiesWithinAABB.clear();
+
+    int minChunkX = MathHelper::floor_double((aabb->minX - 2.0) * 0.0625);
+    int maxChunkX = MathHelper::floor_double((aabb->maxX + 2.0) * 0.0625);
+    int minChunkZ = MathHelper::floor_double((aabb->minZ - 2.0) * 0.0625);
+    int maxChunkZ = MathHelper::floor_double((aabb->maxZ + 2.0) * 0.0625);
+
+    for (int cx = minChunkX; cx <= maxChunkX; cx++)
+    {
+        for (int cz = minChunkZ; cz <= maxChunkZ; cz++)
+        {
+            Chunk *chunk = getChunkIfExists(cx, cz);
+            if (chunk != nullptr)
+                chunk->getEntitiesOfTypeWithinAAAB(classType, aabb, entitiesWithinAABB);
+        }
+    }
+
+    return entitiesWithinAABB;
+}
+
+Entity *World::findNearestEntityWithinAABB(const std::type_info &classType, AxisAlignedBB *aabb, Entity *excludingEntity)
+{
+    if (aabb == nullptr || excludingEntity == nullptr)
+        return nullptr;
+
+    const std::vector<Entity *> &entities = getEntitiesWithinAABB(classType, aabb);
+    Entity *nearest = nullptr;
+    double nearestDistanceSq = std::numeric_limits<double>::max();
+    for (Entity *candidate : entities)
+    {
+        if (candidate == nullptr || candidate == excludingEntity || candidate->isDead)
+            continue;
+        double distanceSq = excludingEntity->getDistanceSqToEntity(candidate);
+        if (distanceSq <= nearestDistanceSq)
+        {
+            nearest = candidate;
+            nearestDistanceSq = distanceSq;
+        }
+    }
+    return nearest;
+}
+
+
+Entity *World::getEntityByID(int_t entityId)
+{
+	for (Entity *entity : loadedEntityList)
+	{
+		if (entity != nullptr && entity->entityId == entityId)
+			return entity;
+	}
+	return nullptr;
+}
+
+std::vector<Entity*> &World::getLoadedEntityList()
+{
+    return loadedEntityList;
+}
+
+int_t World::countEntities(EnumCreatureTypeTag tag)
+{
+	// Size alone is not a valid cache key: one mob can disappear while an
+	// animal is added in the same tick, leaving the vector size unchanged but
+	// the creature categories different. Explicitly invalidate on membership
+	// changes so the Wii keeps the cheap cached counts without stale spawn caps.
+	if (entityCountsDirty)
+	{
+		countedMonsters = 0;
+		countedCreatures = 0;
+		countedWaterCreatures = 0;
+		for (Entity *entity : loadedEntityList)
+		{
+			if (entity->isMob()) countedMonsters++;
+			if (entity->isAnimal()) countedCreatures++;
+			if (entity->isWaterMob()) countedWaterCreatures++;
+		}
+		entityCountsDirty = false;
+	}
+
+	switch (tag)
+	{
+	case EnumCreatureTypeTag::monster_tag:
+		return countedMonsters;
+	case EnumCreatureTypeTag::creature_tag:
+		return countedCreatures;
+	case EnumCreatureTypeTag::waterCreature_tag:
+		return countedWaterCreatures;
+	}
+	return 0;
+}
+
+void World::addLoadedEntities(const std::vector<Entity*>& list)
+{
+    // Dedup (Java relied on GC; here a duplicate entry becomes a dangling pointer after
+    // the entity is deleted+removed once by updateEntities -> crash in the render loop's
+    // typeid(*entity)). Matches the existing guard in onEntityAdded around line 2985.
+    for (size_t i = 0; i < list.size(); i++)
+    {
+        Entity* entity = list[i];
+        if (std::find(loadedEntityList.begin(), loadedEntityList.end(), entity) == loadedEntityList.end())
+        {
+            loadedEntityList.push_back(entity);
+            entityCountsDirty = true;
+        }
+        trackLoadedEntityPointer(entity);
+        obtainEntitySkin(entity);
+    }
+}
+
+void World::unloadEntities(const std::vector<Entity*>& list)
+{
+    for (Entity *entity : list)
+    {
+        // A stale bucket entry may predate the authoritative cleanup in
+        // destroyEntity(). Compare pointer values only before queueing an unload.
+        if (std::find(loadedEntityList.begin(), loadedEntityList.end(), entity) == loadedEntityList.end())
+            continue;
+
+        // A server chunk-unload only removes the local player from that chunk's
+        // spatial index.  Minecraft still owns and uses the player as its camera;
+        // queueing it with ordinary mobs would make updateEntities() destroy it.
+        if (isActiveClientEntity(entity))
+        {
+            entity->addedToChunk = false;
+            continue;
+        }
+
+#if PLATFORM_ENTITY_CHUNK_RETENTION
+        if (!entity->isDead && entity->getChunkRetentionRadius() >= 0)
+        {
+            entity->addedToChunk = false;
+            continue;
+        }
+#endif
+
+        if (std::find(unloadedEntityList.begin(), unloadedEntityList.end(), entity) == unloadedEntityList.end())
+            unloadedEntityList.push_back(entity);
+    }
+}
+
+void World::unloadAllChunks()
+{
+    while (chunkProvider->unload100OldestChunks());
+}
+
+
+bool World::canMineBlock(EntityPlayer *, int_t, int_t, int_t)
+{
+    return true;
+}
+
+bool World::extinguishFire(EntityPlayer *player, int_t x, int_t y, int_t z, int_t side)
+{
+    if (side == 0) --y;
+    if (side == 1) ++y;
+    if (side == 2) --z;
+    if (side == 3) ++z;
+    if (side == 4) --x;
+    if (side == 5) ++x;
+    if (Block::fire != nullptr && getBlockId(x, y, z) == Block::fire->blockID)
+    {
+        playAuxSFXAtEntity(player, 1004, x, y, z, 0);
+        setBlockWithNotify(x, y, z, 0);
+        return true;
+    }
+    return false;
+}
+
+bool World::canBlockBePlacedAt(int blockId, int x, int y, int z, bool flag, int side)
+{
+    int existingBlockId = getBlockId(x, y, z);
+    Block* existingBlock = Block::blocksList[existingBlockId];
+    Block* newBlock = Block::blocksList[blockId];
+    AxisAlignedBB* aabb = newBlock->getCollisionBoundingBoxFromPool(this, x, y, z);
+    
+    if (flag)
+    {
+        aabb = nullptr;
+    }
+    
+    if (aabb != nullptr && !checkIfAABBIsClear(aabb))
+    {
+        return false;
+    }
+    
+    if (existingBlock == Block::waterMoving || existingBlock == Block::waterStill || 
+        existingBlock == Block::lavaMoving || existingBlock == Block::lavaStill || 
+        existingBlock == Block::fire || existingBlock == Block::snow)
+    {
+        existingBlock = nullptr;
+    }
+    
+    return blockId > 0 && existingBlock == nullptr && newBlock->canPlaceBlockOnSide(this, x, y, z, side);
+}
+
+bool World::func_48457_a(EntityPlayer *player, int_t x, int_t y, int_t z, int_t side)
+{
+    return extinguishFire(player, x, y, z, side);
+}
+
+Entity *World::func_4085_a(const std::type_info &)
+{
+    return nullptr;
+}
+
+Entity *World::getSkyBlockType(const std::type_info &classType)
+{
+    return func_4085_a(classType);
+}
+
+Pathfinder *World::getReusablePathfinder(IBlockAccess *blockAccess, bool openDoors, bool breakDoors,
+                                         bool avoidWater, bool canSwim)
+{
+    if (pathfinderCache == nullptr)
+        pathfinderCache = new Pathfinder(blockAccess, openDoors, breakDoors, avoidWater, canSwim);
+    else
+        pathfinderCache->reset(blockAccess, openDoors, breakDoors, avoidWater, canSwim);
+    return pathfinderCache;
+}
+
+PathEntity* World::getPathToEntity(Entity* entity, Entity* target, float maxRange)
+{
+    return getPathToEntity(entity, target, maxRange, true, false, false, false);
+}
+
+PathEntity* World::getPathToEntity(Entity* entity, Entity* target, float maxRange, bool openDoors, bool breakDoors, bool avoidWater, bool canSwim)
+{
+#if PLATFORM_BOUNDED_PATHFIND
+    // Round-robin: only a few mobs may run a full A* search per tick. Mobs that
+    // miss their turn keep their previous path (or none) and retry next tick.
+    if (s_pathfindBudgetThisTick <= 0)
+        return nullptr;
+    s_pathfindBudgetThisTick--;
+#endif
+    int startX = MathHelper::floor_double(entity->posX);
+    int startY = MathHelper::floor_double(entity->posY + 1.0);
+    int startZ = MathHelper::floor_double(entity->posZ);
+    int range = (int)(maxRange + 16.0f);
+    int minX = startX - range;
+    int minY = startY - range;
+    int minZ = startZ - range;
+    int maxX = startX + range;
+    int maxY = startY + range;
+    int maxZ = startZ + range;
+    
+    ChunkCache chunkCache(this, minX, minY, minZ, maxX, maxY, maxZ);
+#if PLATFORM_DSI
+    dsiNoteStackDepth("pathfind");
+#endif
+#if PLATFORM_REUSE_PATHFINDER
+    return getReusablePathfinder(&chunkCache, openDoors, breakDoors, avoidWater, canSwim)
+        ->createEntityPathTo(entity, target, maxRange);
+#else
+    Pathfinder pathfinder(&chunkCache, openDoors, breakDoors, avoidWater, canSwim);
+    return pathfinder.createEntityPathTo(entity, target, maxRange);
+#endif
+}
+
+PathEntity *World::getPathEntityToEntity(Entity *entity, Entity *target, float maxRange,
+                                         bool openDoors, bool breakDoors, bool avoidWater, bool canSwim)
+{
+    return getPathToEntity(entity, target, maxRange, openDoors, breakDoors, avoidWater, canSwim);
+}
+
+PathEntity* World::getEntityPathToXYZ(Entity* entity, int x, int y, int z, float maxRange)
+{
+    return getEntityPathToXYZ(entity, x, y, z, maxRange, true, false, false, false);
+}
+
+PathEntity* World::getEntityPathToXYZ(Entity* entity, int x, int y, int z, float maxRange, bool openDoors, bool breakDoors, bool avoidWater, bool canSwim)
+{
+#if PLATFORM_BOUNDED_PATHFIND
+    if (s_pathfindBudgetThisTick <= 0)
+        return nullptr;
+    s_pathfindBudgetThisTick--;
+#endif
+    int startX = MathHelper::floor_double(entity->posX);
+    int startY = MathHelper::floor_double(entity->posY);
+    int startZ = MathHelper::floor_double(entity->posZ);
+    int range = (int)(maxRange + 8.0f);
+    int minX = startX - range;
+    int minY = startY - range;
+    int minZ = startZ - range;
+    int maxX = startX + range;
+    int maxY = startY + range;
+    int maxZ = startZ + range;
+    
+    ChunkCache chunkCache(this, minX, minY, minZ, maxX, maxY, maxZ);
+#if PLATFORM_DSI
+    dsiNoteStackDepth("pathfind");
+#endif
+#if PLATFORM_REUSE_PATHFINDER
+    return getReusablePathfinder(&chunkCache, openDoors, breakDoors, avoidWater, canSwim)
+        ->createEntityPathTo(entity, x, y, z, maxRange);
+#else
+    Pathfinder pathfinder(&chunkCache, openDoors, breakDoors, avoidWater, canSwim);
+    return pathfinder.createEntityPathTo(entity, x, y, z, maxRange);
+#endif
+}
+
+bool World::isBlockProvidingPowerTo(int x, int y, int z, int side)
+{
+    int blockId = getBlockId(x, y, z);
+    if (blockId == 0)
+    {
+        return false;
+    }
+    
+    return Block::blocksList[blockId]->isIndirectlyPoweringTo(this, x, y, z, side);
+}
+
+bool World::isBlockGettingPowered(int x, int y, int z)
+{
+    if (isBlockProvidingPowerTo(x, y - 1, z, 0)) return true;
+    if (isBlockProvidingPowerTo(x, y + 1, z, 1)) return true;
+    if (isBlockProvidingPowerTo(x, y, z - 1, 2)) return true;
+    if (isBlockProvidingPowerTo(x, y, z + 1, 3)) return true;
+    if (isBlockProvidingPowerTo(x - 1, y, z, 4)) return true;
+    return isBlockProvidingPowerTo(x + 1, y, z, 5);
+}
+
+bool World::isBlockIndirectlyProvidingPowerTo(int x, int y, int z, int side)
+{
+    if (isBlockNormalCube(x, y, z))
+    {
+        return isBlockGettingPowered(x, y, z);
+    }
+    
+    int blockId = getBlockId(x, y, z);
+    if (blockId == 0)
+    {
+        return false;
+    }
+    
+    return Block::blocksList[blockId]->isPoweringTo(this, x, y, z, side);
+}
+
+bool World::isBlockIndirectlyGettingPowered(int x, int y, int z)
+{
+    if (isBlockIndirectlyProvidingPowerTo(x, y - 1, z, 0)) return true;
+    if (isBlockIndirectlyProvidingPowerTo(x, y + 1, z, 1)) return true;
+    if (isBlockIndirectlyProvidingPowerTo(x, y, z - 1, 2)) return true;
+    if (isBlockIndirectlyProvidingPowerTo(x, y, z + 1, 3)) return true;
+    if (isBlockIndirectlyProvidingPowerTo(x - 1, y, z, 4)) return true;
+    return isBlockIndirectlyProvidingPowerTo(x + 1, y, z, 5);
+}
+
+EntityPlayer* World::getClosestPlayerToEntity(Entity* entity, double maxDistance)
+{
+    return getClosestPlayer(entity->posX, entity->posY, entity->posZ, maxDistance);
+}
+
+EntityPlayer* World::getClosestVulnerablePlayerToEntity(Entity *entity, double maxDistance)
+{
+    return entity != nullptr ? getClosestVulnerablePlayer(entity->posX, entity->posY, entity->posZ, maxDistance) : nullptr;
+}
+
+EntityPlayer *World::getClosestVulnerablePlayer(double x, double y, double z, double maxDistance)
+{
+    double closestDist = -1.0;
+    EntityPlayer *closestPlayer = nullptr;
+    for (EntityPlayer *player : playerEntities)
+    {
+        if (player == nullptr || player->capabilities.disableDamage)
+            continue;
+
+        const double distSq = player->getDistanceSq(x, y, z);
+        if ((maxDistance < 0.0 || distSq < maxDistance * maxDistance) &&
+            (closestDist < 0.0 || distSq < closestDist))
+        {
+            closestDist = distSq;
+            closestPlayer = player;
+        }
+    }
+    return closestPlayer;
+}
+
+EntityPlayer* World::getClosestPlayer(double x, double y, double z, double maxDistance)
+{
+#if PLATFORM_SINGLE_LOCAL_PLAYER
+    // Single-player-only profiles can avoid the generic player vector scan. The common entity-AI path therefore has
+    // exactly one local player, so avoid the generic vector scan and keep the
+    // local distance arithmetic on the hardware float FPU.
+    if (playerEntities.size() == 1)
+    {
+        EntityPlayer *player = playerEntities[0];
+#if PLATFORM_FLOAT_ENTITY_AI_MATH
+        const float dx = (float)(player->posX - x);
+        const float dy = (float)(player->posY - y);
+        const float dz = (float)(player->posZ - z);
+        const float distSq = dx * dx + dy * dy + dz * dz;
+        const float maxDistanceFloat = (float)maxDistance;
+        if (maxDistance < 0.0 || distSq < maxDistanceFloat * maxDistanceFloat)
+        {
+            return player;
+        }
+#else
+        const double distSq = player->getDistanceSq(x, y, z);
+        if (maxDistance < 0.0 || distSq < maxDistance * maxDistance)
+        {
+            return player;
+        }
+#endif
+        return nullptr;
+    }
+#endif
+
+    double closestDist = -1.0;
+    EntityPlayer* closestPlayer = nullptr;
+    
+    for (size_t i = 0; i < playerEntities.size(); i++)
+    {
+        EntityPlayer* player = playerEntities[i];
+        double distSq = player->getDistanceSq(x, y, z);
+        
+        if ((maxDistance < 0.0 || distSq < maxDistance * maxDistance) && 
+            (closestDist == -1.0 || distSq < closestDist))
+        {
+            closestDist = distSq;
+            closestPlayer = player;
+        }
+    }
+    
+    return closestPlayer;
+}
+
+EntityPlayer *World::func_48456_a(double x, double z, double maxDistance)
+{
+    double closestDist = -1.0;
+    EntityPlayer *closest = nullptr;
+    for (EntityPlayer *player : playerEntities)
+    {
+        if (player == nullptr)
+            continue;
+        const double distSq = player->getDistanceSq(x, player->posY, z);
+        if ((maxDistance < 0.0 || distSq < maxDistance * maxDistance) &&
+            (closestDist < 0.0 || distSq < closestDist))
+        {
+            closestDist = distSq;
+            closest = player;
+        }
+    }
+    return closest;
+}
+
+
+EntityPlayer* World::getPlayerEntityByName(const jstring& name)
+{
+    for (size_t i = 0; i < playerEntities.size(); i++)
+    {
+        if (name == playerEntities[i]->username)
+        {
+            return playerEntities[i];
+        }
+    }
+    
+    return nullptr;
+}
+
+void World::setChunkData(int x, int y, int z, int width, int height, int depth, const std::vector<byte_t> &data)
+{
+    int chunkX = JavaArithmetic::intShr(x, 4);
+    int chunkZ = JavaArithmetic::intShr(z, 4);
+    int endChunkX = JavaArithmetic::intShr((x + width) - 1, 4);
+    int endChunkZ = JavaArithmetic::intShr((z + depth) - 1, 4);
+    int offset = 0;
+    int minY = y;
+    int maxY = y + height;
+    
+    if (minY < 0)
+    {
+        minY = 0;
+    }
+    if (maxY > WorldHeight::HEIGHT)
+    {
+        maxY = WorldHeight::HEIGHT;
+    }
+    
+    for (int cx = chunkX; cx <= endChunkX; cx++)
+    {
+        int localMinX = x - cx * 16;
+        int localMaxX = (x + width) - cx * 16;
+        
+        if (localMinX < 0)
+        {
+            localMinX = 0;
+        }
+        if (localMaxX > 16)
+        {
+            localMaxX = 16;
+        }
+        
+        for (int cz = chunkZ; cz <= endChunkZ; cz++)
+        {
+            int localMinZ = z - cz * 16;
+            int localMaxZ = (z + depth) - cz * 16;
+            
+            if (localMinZ < 0)
+            {
+                localMinZ = 0;
+            }
+            if (localMaxZ > 16)
+            {
+                localMaxZ = 16;
+            }
+            
+            offset = getChunkFromChunkCoords(cx, cz)->setChunkData(const_cast<byte_t *>(data.data()), localMinX, minY, localMinZ, 
+                                                                     localMaxX, maxY, localMaxZ, offset);
+            markBlocksDirty(cx * 16 + localMinX, minY, cz * 16 + localMinZ,
+                           cx * 16 + localMaxX, maxY, cz * 16 + localMaxZ);
+        }
+    }
+}
+
+void World::sendQuittingDisconnectingPacket()
+{
+}
+
+void World::checkSessionLock()
+{
+    saveHandler->checkSessionLock();
+}
+
+void World::setWorldTime(long_t time)
+{
+    worldInfo->setWorldTime(time);
+}
+
+long_t World::getSeed() const
+{
+    return worldInfo != nullptr ? worldInfo->getSeed() : 0LL;
+}
+
+long_t World::getRandomSeed()
+{
+    return worldInfo->getRandomSeed();
+}
+
+Random &World::setRandomSeed(int_t x, int_t z, int_t salt)
+{
+    const ulong_t seedBits =
+        static_cast<ulong_t>(static_cast<long_t>(x)) * UINT64_C(341873128712) +
+        static_cast<ulong_t>(static_cast<long_t>(z)) * UINT64_C(132897987541) +
+        static_cast<ulong_t>(getRandomSeed()) +
+        static_cast<ulong_t>(static_cast<long_t>(salt));
+    rand.setSeed(JavaArithmetic::longFromBits(seedBits));
+    return rand;
+}
+
+long_t World::getWorldTime()
+{
+    return worldInfo->getWorldTime();
+}
+
+ChunkCoordinates World::getSpawnPoint()
+{
+    // Same Java copy semantics without forcing every C++ caller to own a heap object.
+    return ChunkCoordinates(worldInfo->getSpawnX(), worldInfo->getSpawnY(), worldInfo->getSpawnZ());
+}
+
+void World::setSpawnPoint(ChunkCoordinates* coordinates)
+{
+    worldInfo->setSpawn(coordinates->x, coordinates->y, coordinates->z);
+}
+
+void World::joinEntityInSurroundings(Entity* entity)
+{
+    int chunkX = MathHelper::floor_double(entity->posX * 0.0625);
+    int chunkZ = MathHelper::floor_double(entity->posZ * 0.0625);
+    // Vanilla's 5x5. This used to be PLATFORM_CHUNK_CACHE_RADIUS under the
+    // console profile, which happened to be 2 on the PS2 and so changed nothing;
+    // on a platform with a larger cache it would have GROWN the swept area past
+    // vanilla, which is the opposite of what a memory budget wants. The radius is
+    // vanilla everywhere now and the guard below is what does the actual work.
+    const int RANGE = 2;
+
+    for (int x = chunkX - RANGE; x <= chunkX + RANGE; x++)
+    {
+        for (int z = chunkZ - RANGE; z <= chunkZ + RANGE; z++)
+        {
+#if PLATFORM_BOUNDED_WORLD
+            // Do not force-generate the whole 5x5 area here (it stalls for seconds
+            // in new terrain). Touch only resident chunks; the mesher and on-demand
+            // physics generate what is actually needed, spread across frames.
+            if (!chunkProvider->chunkExists(x, z))
+                continue;
+#endif
+            getChunkFromChunkCoords(x, z);
+        }
+    }
+    
+    auto it = std::find(loadedEntityList.begin(), loadedEntityList.end(), entity);
+    if (it == loadedEntityList.end())
+    {
+        loadedEntityList.push_back(entity);
+        trackLoadedEntityPointer(entity);
+        entityCountsDirty = true;
+    }
+}
+
+bool World::loadTexture(EntityPlayer* player, int x, int y, int z)
+{
+    return true;
+}
+
+void World::setEntityState(Entity* entity, byte_t byte0) // func_9425_a
+{
+}
+
+void World::updateEntityList()
+{
+    for (auto it = unloadedEntityList.begin(); it != unloadedEntityList.end();)
+    {
+        Entity* entity = *it;
+        auto findIt = std::find(loadedEntityList.begin(), loadedEntityList.end(), entity);
+        if (findIt != loadedEntityList.end())
+        {
+            loadedEntityList.erase(findIt);
+            untrackLoadedEntityPointer(entity);
+            entityCountsDirty = true;
+        }
+        ++it;
+    }
+    
+    for (size_t i = 0; i < unloadedEntityList.size(); i++)
+    {
+        Entity* entity = unloadedEntityList[i];
+        int chunkX = entity->chunkCoordX;
+        int chunkZ = entity->chunkCoordZ;
+        
+        if (entity->addedToChunk)
+        {
+            Chunk *chunk = getChunkIfExists(chunkX, chunkZ);
+            if (chunk != nullptr)
+                chunk->removeEntity(entity);
+        }
+    }
+    
+    for (size_t j = 0; j < unloadedEntityList.size(); j++)
+    {
+        releaseEntitySkin(unloadedEntityList[j]);
+    }
+    
+    unloadedEntityList.clear();
+    
+    for (size_t k = 0; k < loadedEntityList.size(); k++)
+    {
+        Entity* entity = loadedEntityList[k];
+        
+        if (entity->ridingEntity != nullptr)
+        {
+            if (!entity->ridingEntity->isDead && entity->ridingEntity->riddenByEntity == entity)
+            {
+                continue;
+            }
+            
+            entity->ridingEntity->riddenByEntity = nullptr;
+            entity->ridingEntity = nullptr;
+        }
+        
+        if (entity->isDead)
+        {
+            int chunkX = entity->chunkCoordX;
+            int chunkZ = entity->chunkCoordZ;
+            
+            if (entity->addedToChunk)
+            {
+                Chunk *chunk = getChunkIfExists(chunkX, chunkZ);
+                if (chunk != nullptr)
+                    chunk->removeEntity(entity);
+            }
+            
+            loadedEntityList.erase(loadedEntityList.begin() + static_cast<std::ptrdiff_t>(k));
+            untrackLoadedEntityPointer(entity);
+            entityCountsDirty = true;
+            k--;
+            releaseEntitySkin(entity);
+        }
+    }
+}
+
+IChunkProvider* World::getIChunkProvider()
+{
+    return chunkProvider;
+}
+
+void World::playNoteAt(int x, int y, int z, int instrument, int pitch)
+{
+    int blockId = getBlockId(x, y, z);
+    if (blockId > 0)
+    {
+        Block::blocksList[blockId]->powerBlock(this, x, y, z, instrument, pitch);
+    }
+}
+
+ISaveHandler *World::getSaveHandler() const
+{
+    return saveHandler;
+}
+
+WorldInfo* World::getWorldInfo()
+{
+    return worldInfo;
+}
+
+std::uint32_t World::getChunkTopologyVersion() const
+{
+    return chunkProvider != nullptr ? chunkProvider->getChunkTopologyVersion() : 0u;
+}
+
+bool World::isLimitedWorld() const
+{
+    return worldInfo != nullptr && worldInfo->isLimitedWorld();
+}
+
+void World::updateAllPlayersSleepingFlag()
+{
+    allPlayersSleeping = !playerEntities.empty();
+    
+    for (auto it = playerEntities.begin(); it != playerEntities.end(); ++it)
+    {
+        EntityPlayer* player = *it;
+        if (!player->isPlayerSleeping())
+        {
+            allPlayersSleeping = false;
+            break;
+        }
+    }
+}
+
+void World::wakeUpAllPlayers()
+{
+    allPlayersSleeping = false;
+    
+    for (auto it = playerEntities.begin(); it != playerEntities.end(); ++it)
+    {
+        EntityPlayer* player = *it;
+        if (player->isPlayerSleeping())
+        {
+            player->wakeUpPlayer(false, false, true);
+        }
+    }
+    
+    stopPrecipitation();
+}
+
+bool World::isAllPlayersFullyAsleep()
+{
+    if (allPlayersSleeping && !multiplayerWorld)
+    {
+        for (auto it = playerEntities.begin(); it != playerEntities.end(); ++it)
+        {
+            EntityPlayer* player = *it;
+            if (!player->isPlayerFullyAsleep())
+            {
+                return false;
+            }
+        }
+        
+        return true;
+    }
+    
+    return false;
+}
+
+float World::getThunderStrengthInterpolated(float partialTicks)
+{
+    return (prevThunderingStrength + (thunderingStrength - prevThunderingStrength) * partialTicks) * getRainStrengthInterpolated(partialTicks);
+}
+
+float World::getRainStrengthInterpolated(float partialTicks)
+{
+    return prevRainingStrength + (rainingStrength - prevRainingStrength) * partialTicks;
+}
+
+float World::getRainStrength(float f)
+{
+    return getRainStrengthInterpolated(f);
+}
+
+float World::getThunderStrength(float f)
+{
+    return getThunderStrengthInterpolated(f);
+}
+
+float World::getWeightedThunderStrength(float partialTicks)
+{
+    return getThunderStrengthInterpolated(partialTicks);
+}
+
+
+void World::setRainStrength(float strength)
+{
+    prevRainingStrength = strength;
+    rainingStrength = strength;
+}
+
+bool World::isThundering()
+{
+    return (double)getThunderStrengthInterpolated(1.0f) > 0.9;
+}
+
+bool World::isRaining()
+{
+    return (double)getRainStrengthInterpolated(1.0f) > 0.2;
+}
+
+bool World::canLightningStrikeAt(int x, int y, int z)
+{
+    if (!isRaining())
+        return false;
+    if (!canBlockSeeTheSky(x, y, z))
+        return false;
+    if (getPrecipitationHeight(x, z) > y)
+        return false;
+
+    BiomeGenBase *biome = getBiomeGenForCoords(x, z);
+    return biome != nullptr && !biome->getEnableSnow() && biome->canSpawnLightningBolt();
+}
+
+bool World::canBlockBeRainedOn(int x, int y, int z)
+{
+    return canLightningStrikeAt(x, y, z);
+}
+
+bool World::isBlockHighHumidity(int_t x, int_t, int_t z)
+{
+    BiomeGenBase *biome = getBiomeGenForCoords(x, z);
+    return biome != nullptr && biome->isHighHumidity();
+}
+
+double World::getSeaLevel() const
+{
+    return worldInfo != nullptr && worldInfo->getTerrainType() == WorldType::FLAT ? 0.0 : 63.0;
+}
+
+
+void World::setItemData(const jstring& key, MapDataBase* mapData)
+{
+    mapStorage->setData(key, mapData);
+}
+
+MapDataBase* World::loadItemData(const std::type_info& classType, const jstring& key)
+{
+    return mapStorage->loadData(classType, key);
+}
+
+MapDataBase* World::loadItemData(const jstring& key, MapDataFactory factory)
+{
+    return mapStorage->loadData(key, factory);
+}
+
+int World::getUniqueDataId(const jstring& key)
+{
+    return mapStorage->getUniqueDataId(key);
+}
+
+void World::playAuxSFX(int type, int x, int y, int z, int data)
+{
+    playAuxSFXAtEntity(nullptr, type, x, y, z, data);
+}
+
+void World::playAuxSFXAtEntity(EntityPlayer* player, int type, int x, int y, int z, int data)
+{
+    for (size_t i = 0; i < worldAccesses.size(); i++)
+    {
+        worldAccesses[i]->playAuxSFX(player, type, x, y, z, data);
+    }
+}
+bool World::isSafeToSave(int_t counter)
+{
+    // Java func_650_a: this is not only a boolean check; it performs
+    // incremental chunk saving while the pause menu shows "Saving level...".
+    return saveAllChunks(counter);
+}
+
+void World::isTrapdoorOpen(int_t i, int_t j, int_t k, int_t l, int_t i1)
+{
+    playAuxSFXAtEntity(nullptr, i, j, k, l, i1);
+}
+
+void World::getTrapdoorFacing(EntityPlayer *entityplayer, int_t i, int_t j, int_t k, int_t l, int_t i1)
+{
+    playAuxSFXAtEntity(entityplayer, i, j, k, l, i1);
+}
+
+
+int_t World::getHeight()
+{
+    return WorldHeight::HEIGHT;
+}
+
+bool World::func_48452_a()
+{
+    return false;
+}

@@ -1,0 +1,184 @@
+#pragma once
+
+#include <string>
+#include <utility>
+#include <vector>
+#include <fstream>
+#include <mutex>
+#include "java/Type.h"
+#include "platform/PlatformConfig.h"
+#if PLATFORM_REGION_WHOLE_FILE_BUFFER
+#  if PLATFORM_REGION_RANDOM_ACCESS
+#include "RegionStorageStream.h"
+#  else
+#include "RegionMemoryStream.h"
+#  endif
+#else
+#include "RegionFileStream.h"
+#endif
+
+// net.minecraft.src.RegionFile
+// Uses zlib for compression (matching Java's DeflaterOutputStream / InflaterInputStream)
+class RegionFile
+{
+public:
+#if PLATFORM_DSI
+    // Writes the pending offset table now (flushHeaderLocked()), if any save
+    // changed it since the last write. RegionFileCache::flushPendingHeaders()
+    // calls this while a menu is open, where the SD write cannot stall play.
+    void flushPendingHeader();
+#endif
+    enum class ReadStatus
+    {
+        Missing,
+        Success,
+        InvalidCoordinates,
+        InvalidSector,
+        InvalidLength,
+        TruncatedData,
+        UnsupportedCompression,
+        DecompressionFailed,
+        IoError
+    };
+
+    explicit RegionFile(const std::string &path, bool readOnly = false);
+    ~RegionFile();
+
+    int_t getSizeDelta();
+    // Decompress into caller-owned scratch.  Chunk I/O is synchronous, so the
+    // loader can retain this capacity across saves/loads instead of allocating
+    // and freeing an ~85KB vector for every chunk.
+    bool getChunkData(int_t x, int_t z, std::vector<byte_t> &out,
+                      ReadStatus *status = nullptr);
+    // Entry point for a caller that wants to run inflate() itself (ChunkProvider's
+    // sliced chunk-load path -- see its own comment). Returns the still-compressed
+    // sector bytes and the format byte (1 = gzip, 2 = zlib, matching the on-disk
+    // version byte writeSector() writes) instead of inflating them here.
+    bool readCompressedChunkSector(int_t x, int_t z, std::vector<byte_t> &compressedOut,
+                                    byte_t &versionOut, ReadStatus *status = nullptr);
+    std::vector<byte_t> getChunkDataForWrite(int_t x, int_t z);
+    void write(int_t x, int_t z, const byte_t *data, int_t length);
+    // Entry point for a caller that already ran deflate() to completion
+    // itself (ChunkProvider's sliced chunk-save path -- see its own comment).
+    // Does the same sector-allocation and file write write() does after its
+    // own compress2() call, just skipping that call since compressedData is
+    // already a finished zlib stream.
+    void writeAlreadyCompressed(int_t x, int_t z, const byte_t *compressedData,
+                                std::size_t compressedLength);
+    void close();
+    bool hasChunk(int_t x, int_t z);
+
+    // Used only by RegionFileCache
+    const std::string filePath;
+
+private:
+    bool outOfBounds(int_t x, int_t z);
+    int_t getOffset(int_t x, int_t z);
+    void setOffset(int_t x, int_t z, int_t value);
+    void setTimestamp(int_t x, int_t z, int_t value);
+    // appendsToEnd: the run starts at the current end of the file (DSi only
+    // uses it, to batch such writes -- see appendBuffer).
+    void writeSector(int_t sectorNum, const byte_t *data, int_t length, bool appendsToEnd = false);
+    // Shared tail of write()/writeAlreadyCompressed(): sector allocation and
+    // the actual file write, given an already-compressed buffer. Caller must
+    // hold mtx.
+    void writeCompressedSectorsLocked(int_t x, int_t z, const byte_t *compressedData,
+                                       std::size_t compressedBytes);
+
+#if PLATFORM_REGION_WHOLE_FILE_BUFFER
+#  if PLATFORM_REGION_RANDOM_ACCESS
+    // Read-only region access keeps only the 8 KiB header resident and fetches
+    // requested sector ranges on demand. The first write materializes the full
+    // region so the existing copy-on-write allocator and flush path stay intact.
+    RegionStorageStream dataFile;
+#  else
+    // Storage backends without cheap random-access files keep the region in an
+    // in-memory buffer: loaded from storage in the ctor, written back in close().
+    // All the seek/read/write logic operates on it unchanged.
+    RegionMemoryStream dataFile;
+#  endif
+#else
+    // A real stream on disk, or a read-only view of a region inside assets.pak.
+    RegionFileStream dataFile;
+#endif
+    int_t offsets[1024];
+    int_t timestamps[1024];
+
+    // Runtime validation of the 1024 region-header entries.  An offset can be
+    // non-zero yet still be unsafe (out of range or overlapping another chunk).
+    // Keep that distinction so a corrupt entry is never read as another chunk.
+    bool entryValid[1024];
+
+    std::vector<bool> sectorFree;
+
+    // Owner of each physical 4 KiB sector: chunk header index [0,1023], -1 for
+    // genuinely free, -2 for a sector referenced by an invalid header entry.
+    // Invalid/recoverable data stays reserved until the header is repaired or
+    // the region is reopened after a successful rewrite.
+    std::vector<int_t> sectorOwner;
+    // Compressed data is needed only while the RegionFile lock is held.  Keep
+    // one reusable buffer per open region rather than churning the heap for
+    // every read and deflate write.
+#if PLATFORM_DSI
+    // One buffer shared by every open region (the DSi build is single-threaded
+    // and a region only uses it under its own lock, never across a call into
+    // another region). Kept per region, each one held on to the largest chunk
+    // it ever read for as long as it stayed open.
+    static std::vector<byte_t> &sharedIoScratch();
+    std::vector<byte_t> &ioScratch = sharedIoScratch();
+#else
+    std::vector<byte_t> ioScratch;
+#endif
+    int_t sizeDelta;
+    // Set once write() modifies the region after open/load. The PS2 close()
+    // path skips the slow whole-file Memory Card write-back when still clean
+    // (regions the player only read while passing through).
+    bool dirty = false;
+    bool readOnly = false;
+#if PLATFORM_DSI
+    // DSi: a chunk's sectors go out as one sector-aligned write (header,
+    // data and zero padding together) staged here -- see writeSector().
+    // Shared like ioScratch.
+    static std::vector<byte_t> &sharedSectorScratch();
+    std::vector<byte_t> &sectorScratch = sharedSectorScratch();
+    // DSi: setTimestamp() only updates timestamps[]; the 4 KiB table is
+    // written once in close(). Nothing reads timestamps back to locate a
+    // chunk, so a stale on-disk table after a power loss costs nothing.
+    bool timestampsDirty = false;
+    // DSi: setOffset() updates offsets[] only; the 4 KiB offset table goes to
+    // disk in one write every kDsiHeaderFlushEvery chunk saves, when a menu opens
+    // (flushPendingHeader()) and in close()
+    // (flushHeaderLocked()). Sectors a rewritten chunk gave up stay reserved
+    // in pendingFreeSectors (sector, owner) until that flush, so the on-disk
+    // header always points at intact data: a power loss before the flush
+    // loses only the newest saves, never corrupts a chunk.
+    int pendingHeaderUpdates = 0;
+    std::vector<std::pair<int_t, int_t>> pendingFreeSectors;
+    void flushHeaderLocked();
+    // DSi: sectors that grow the file wait here and go out as ONE sequential
+    // write (flushAppendLocked()) instead of one write per chunk save.
+    // Real-hardware log 75d09a53: a 4KB append took 42 to 372ms -- in
+    // multiples of ~45ms, the cost of one SD write -- because each grow also
+    // pays for the FAT and directory updates behind it. They are contiguous
+    // by construction (a grow always starts at the end of the file, and the
+    // allocator's sectorFree/sectorOwner already count them), so eight saves
+    // cost one data write plus the header write that was already batched.
+    // Flushed before the header (data first: the header must never point
+    // past what is on disk), when it reaches kDsiAppendFlushSectors, before a
+    // read of a sector inside it, and in close(). Rewrites that land inside
+    // it are applied to the buffer. A power loss loses only the newest saves,
+    // which the header does not yet reference either.
+    std::vector<byte_t> appendBuffer;
+    int_t appendStartSector = 0;
+    int_t appendSectors = 0;
+    void flushAppendLocked();
+    void flushAppendIfOverlapsLocked(int_t sector, int_t count);
+#endif
+    std::mutex mtx;
+#if PLATFORM_REGION_WHOLE_FILE_BUFFER
+    // close() flushes the buffer to storage; guard against the double flush from
+    // RegionFileCache::clearCache() (explicit close() followed by delete/dtor).
+    bool flushed = false;
+#endif
+
+};

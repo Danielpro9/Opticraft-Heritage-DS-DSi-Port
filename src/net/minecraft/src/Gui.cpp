@@ -1,0 +1,167 @@
+#include "Gui.h"
+#include "Tessellator.h"
+#include "FontRenderer.h"
+#include "platform/RenderAPI.h"
+#ifdef DSI_PLATFORM
+#include "dsi/minecraft/DsiBottomCanvas.h"
+#endif
+
+Gui::Gui()
+	: zLevel(0.0f)
+{
+}
+
+void Gui::drawHorizontalLine(int_t x1, int_t x2, int_t y, int_t color)
+{
+	if (x2 < x1)
+	{
+		int_t tmp = x1;
+		x1 = x2;
+		x2 = tmp;
+	}
+	drawRect(x1, y, x2 + 1, y + 1, color);
+}
+
+void Gui::drawVerticalLine(int_t x, int_t y1, int_t y2, int_t color)
+{
+	if (y2 < y1)
+	{
+		int_t tmp = y1;
+		y1 = y2;
+		y2 = tmp;
+	}
+	drawRect(x, y1 + 1, x + 1, y2, color);
+}
+
+void Gui::drawRect(int_t x1, int_t y1, int_t x2, int_t y2, int_t color)
+{
+#ifdef DSI_PLATFORM
+	if (dsiBottomCanvasActive())
+	{
+		dsiBottomCanvasFill(x1, y1, x2, y2, static_cast<unsigned int>(color));
+		return;
+	}
+#endif
+	if (x1 < x2)
+	{
+		int_t tmp = x1;
+		x1 = x2;
+		x2 = tmp;
+	}
+	if (y1 < y2)
+	{
+		int_t tmp = y1;
+		y1 = y2;
+		y2 = tmp;
+	}
+	float_t a = (float_t)((color >> 24) & 0xff) / 255.0f;
+	float_t r = (float_t)((color >> 16) & 0xff) / 255.0f;
+	float_t g = (float_t)((color >> 8)  & 0xff) / 255.0f;
+	float_t b = (float_t)( color        & 0xff) / 255.0f;
+	Tessellator *tess = &Tessellator::instance;
+	renderEnable(RenderCapability::Blend);
+	renderDisable(RenderCapability::Texture2D);
+	renderBlendFunc(RenderBlendFactor::SrcAlpha, RenderBlendFactor::OneMinusSrcAlpha);
+#if PLATFORM_DSI
+	// Real-hardware report: Legacy UI's flat panel fills (LegacyOptionsPanel's
+	// solid background behind the world-list/debug-cheats/options screens --
+	// this is the function those panels draw with) render see-through on DSi,
+	// showing the world/panorama behind instead of a solid fill, sometimes
+	// flickering. This function was the one remaining flat-colour draw path
+	// still relying on renderColor4f() (RenderAPI_DSI.cpp: sets g_poly.alpha31
+	// as separate, external GL-style state, applied only when
+	// drawInterleavedMesh() next runs) instead of embedding the colour in the
+	// Tessellator buffer itself. drawGradientRect() right below already uses
+	// the embedded-colour path (tess->setColorRGBA_F() before each addVertex())
+	// and is confirmed working on real hardware (the pause-menu vignette,
+	// drawPanorama's cross-fade) -- switching this to the same proven
+	// mechanism sidesteps whatever about the separate-global-state path is
+	// losing this draw's alpha/colour, without needing to isolate the exact
+	// mechanism. DSi-only: the external-state path is untouched on every
+	// other platform, which has no report of this symptom.
+	tess->startDrawingQuads();
+	tess->setColorRGBA_F(r, g, b, a);
+	tess->addVertex(x1, y2, 0.0);
+	tess->addVertex(x2, y2, 0.0);
+	tess->addVertex(x2, y1, 0.0);
+	tess->addVertex(x1, y1, 0.0);
+#else
+	renderColor4f(r, g, b, a);
+	tess->startDrawingQuads();
+	tess->addVertex(x1, y2, 0.0);
+	tess->addVertex(x2, y2, 0.0);
+	tess->addVertex(x2, y1, 0.0);
+	tess->addVertex(x1, y1, 0.0);
+#endif
+	tess->draw();
+	renderEnable(RenderCapability::Texture2D);
+	renderDisable(RenderCapability::Blend);
+}
+
+void Gui::drawGradientRect(int_t x1, int_t y1, int_t x2, int_t y2, int_t colorTop, int_t colorBottom)
+{
+#ifdef DSI_PLATFORM
+	if (dsiBottomCanvasActive())
+	{
+		dsiBottomCanvasGradient(x1, y1, x2, y2, static_cast<unsigned int>(colorTop), static_cast<unsigned int>(colorBottom));
+		return;
+	}
+#endif
+	float_t aT = (float_t)((colorTop    >> 24) & 0xff) / 255.0f;
+	float_t rT = (float_t)((colorTop    >> 16) & 0xff) / 255.0f;
+	float_t gT = (float_t)((colorTop    >> 8)  & 0xff) / 255.0f;
+	float_t bT = (float_t)( colorTop           & 0xff) / 255.0f;
+	float_t aB = (float_t)((colorBottom >> 24) & 0xff) / 255.0f;
+	float_t rB = (float_t)((colorBottom >> 16) & 0xff) / 255.0f;
+	float_t gB = (float_t)((colorBottom >> 8)  & 0xff) / 255.0f;
+	float_t bB = (float_t)( colorBottom        & 0xff) / 255.0f;
+	renderDisable(RenderCapability::Texture2D);
+	renderEnable(RenderCapability::Blend);
+	renderDisable(RenderCapability::AlphaTest);
+	renderBlendFunc(RenderBlendFactor::SrcAlpha, RenderBlendFactor::OneMinusSrcAlpha);
+	renderShadeModel(RenderShadeModel::Smooth);
+	Tessellator *tess = &Tessellator::instance;
+	tess->startDrawingQuads();
+	tess->setColorRGBA_F(rT, gT, bT, aT);
+	tess->addVertex(x2, y1, 0.0);
+	tess->addVertex(x1, y1, 0.0);
+	tess->setColorRGBA_F(rB, gB, bB, aB);
+	tess->addVertex(x1, y2, 0.0);
+	tess->addVertex(x2, y2, 0.0);
+	tess->draw();
+	renderShadeModel(RenderShadeModel::Flat);
+	renderDisable(RenderCapability::Blend);
+	renderEnable(RenderCapability::AlphaTest);
+	renderEnable(RenderCapability::Texture2D);
+}
+
+void Gui::drawCenteredString(FontRenderer *fontrenderer, const std::string &s, int_t x, int_t y, int_t color)
+{
+	fontrenderer->drawStringWithShadow(s, x - fontrenderer->getStringWidth(s) / 2, y, color);
+}
+
+void Gui::drawString(FontRenderer *fontrenderer, const std::string &s, int_t x, int_t y, int_t color)
+{
+	fontrenderer->drawStringWithShadow(s, x, y, color);
+}
+
+void Gui::drawTexturedModalRect(int_t x, int_t y, int_t texX, int_t texY, int_t w, int_t h)
+{
+#ifdef DSI_PLATFORM
+	if (dsiBottomCanvasActive())
+	{
+		dsiBottomCanvasTexRect(x, y, texX, texY, w, h);
+		return;
+	}
+#endif
+	float_t f  = 0.00390625f; // 1/256
+	float_t f1 = 0.00390625f;
+	Tessellator *tess = &Tessellator::instance;
+
+	tess->startDrawingQuads();
+	tess->addVertexWithUV(x + 0, y + h, zLevel, (float_t)(texX + 0) * f,  (float_t)(texY + h) * f1);
+	tess->addVertexWithUV(x + w, y + h, zLevel, (float_t)(texX + w) * f,  (float_t)(texY + h) * f1);
+	tess->addVertexWithUV(x + w, y + 0, zLevel, (float_t)(texX + w) * f,  (float_t)(texY + 0) * f1);
+	tess->addVertexWithUV(x + 0, y + 0, zLevel, (float_t)(texX + 0) * f,  (float_t)(texY + 0) * f1);
+	tess->draw();
+}

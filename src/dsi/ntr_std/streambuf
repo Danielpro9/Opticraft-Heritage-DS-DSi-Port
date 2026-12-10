@@ -1,0 +1,3 @@
+// Plain-DS build: see ntr_iostream.h.
+#pragma once
+#include "ntr_iostream.h"

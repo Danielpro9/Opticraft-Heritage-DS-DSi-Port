@@ -1,0 +1,683 @@
+# SPDX-License-Identifier: CC0-1.0
+#
+# BlocksDS Makefile for the REAL game (OptiCraftDsi.nds), as opposed to
+# Makefile's DsiBringup.nds hardware smoke test. Separate on purpose: this
+# target pulls in the entire shared src/client + src/net/minecraft/src +
+# src/java + src/util + src/platform tree (the same set cmake/
+# SourceSelection.cmake's mcbeta_collect_common_sources() gives PC/PS2/Wii),
+# which is orders of magnitude bigger and far less proven than the bring-up
+# smoke test. If this target's source list or flags turn out to need
+# iterating, DsiBringup.nds -- already confirmed working on real hardware --
+# must not be put at risk; hence its own Makefile, untouched here.
+#
+#   cd src/dsi && make -f Makefile.game
+#
+# Produces OptiCraftDsi.nds.
+
+export BLOCKSDS			?= /opt/blocksds/core
+export BLOCKSDSEXT		?= /opt/blocksds/external
+
+export WONDERFUL_TOOLCHAIN	?= /opt/wonderful
+ARM_NONE_EABI_PATH	?= $(WONDERFUL_TOOLCHAIN)/toolchain/gcc-arm-none-eabi/bin/
+
+NAME		:= OptiCraftDsi
+# Build variants, e.g. the one with the container screens on the bottom screen:
+#   make -f Makefile.game VARIANT_NAME=OptiCraftDsiInventory \
+#        EXTRA_DEFINES=-DDSI_BOTTOM_SCREEN_INVENTORY=1
+# (each name has its own build directory and ROM). Deliberately not a NAME=
+# override: command-line variables reach the sub-make that builds the ARM7
+# binary, whose own NAME would then be replaced and its ELF land elsewhere.
+ifneq ($(VARIANT_NAME),)
+NAME		:= $(VARIANT_NAME)
+endif
+EXTRA_DEFINES	?=
+# Optimisation level; the NTR build (4 MB of RAM for the whole image) uses -Os.
+OPT		?= -O2
+
+# DSi/TWiLight Menu++ home-menu banner. icon.bmp is a hand-built 32x32, 4bpp
+# (16-colour indexed) BMP -- the format ndstool's -b flag expects (see
+# Makefile's own longer-standing note on this same requirement, sourced from
+# BlocksDS docs/internal/build_process.md section 5); Pillow/most image tools
+# only ever write 8bpp BMPs, so this one was packed by hand rather than
+# exported normally. Quantized down from a user-supplied source PNG -- swap
+# for different artwork whenever wanted, same filename, same format.
+GAME_TITLE	:= Minecraft: Heritage Edition
+GAME_SUBTITLE	:= DSi Port
+# Left blank on purpose: OptiJuegos made the original (non-DSi) project this
+# fork builds on, not this port specifically -- crediting them here as this
+# ROM's author would be misattributing someone else's separate work.
+GAME_AUTHOR	:=
+GAME_ICON	:= icon.bmp
+
+# The shared engine tree (same set as cmake/SourceSelection.cmake's
+# mcbeta_collect_common_sources(), minus src/external which is added below
+# separately since it sits next to, not under, these), plus this platform's
+# own system/ (early init) and lwjgl/ (Display_dsi.cpp) trees. NOT "tools" or
+# "probe": those hold DsiBringup.cpp's and ThreadProbe.cpp's own main(),
+# which would collide with main_dsi.cpp's below.
+# "compat" is here for dsi_atomic_fallback.c (see that file), not for the
+# shadow headers -- mutex/thread/condition_variable have no extension, so
+# find -name "*.c"/"*.cpp" below never matches them; they still only feed
+# INCLUDEDIRS as before. "net" (this project's own src/dsi/net/, not the
+# shared "../net" = src/net/ a few entries over) holds DsiNetworkSocket.cpp/
+# DsiPacketStream.cpp -- see NetworkManager.h's own DSI_PLATFORM comment.
+SOURCEDIRS	:= ../client ../java ../net ../util ../platform ../external system lwjgl java minecraft render compat net audio
+# "audio": the hand-converted sound file reader and the sound hardware hooks
+# (DsiSoundFiles.cpp, DsiAudio.h). No decoder: the sounds are converted outside the port.
+# "compat" first: for #include <...>, -I directories are searched in the
+# order given, before the compiler's own built-in system headers either way,
+# but listing it first here keeps that precedence obvious at a glance.
+#
+# ../../external/zlib and ../../external/stb are git submodules at the repo
+# root (see ../../.gitmodules), the same ones the PC CMake target links
+# against (zlibstatic) and includes (stb) -- RegionFile.cpp/
+# CompressedStreamTools.cpp/etc need <zlib.h> for chunk/NBT compression (the
+# same "chunk streaming to SD" feature this whole port started from), and
+# src/external/stb_image.cpp needs stb_image.h. Neither has a DSi-specific
+# replacement: it is the same zlib deflate/inflate code every platform uses.
+INCLUDEDIRS	:= compat .. ../../external/zlib ../../external/stb build/$(NAME)/zconf
+# Plain DS (NTR_COMPAT=1): ntr_std/ first, so <istream>/<sstream>/<fstream>/<iomanip>/<locale>
+# resolve to the small locale-free streams in ntr_std/ntr_iostream.h instead of libstdc++'s
+# (about 300 KB less ARM9 image on a 4 MB machine). The DSi build keeps the real library.
+ifeq ($(NTR_COMPAT),1)
+INCLUDEDIRS	:= ntr_std $(INCLUDEDIRS)
+endif
+
+DEFINES		:= -DDSI_PLATFORM=1
+
+# This project's first custom ARM7 core (arm7/main_arm7.c): the prebuilt
+# "libnds only" core used before has no DSWiFi support, and only the ARM7
+# CPU can talk to the WiFi chip -- multiplayer needs this built and linked
+# in regardless of what the ARM9 side does. Built by its own sub-make
+# (arm7/Makefile), the same two-separate-builds-joined-by-ndstool shape
+# BlocksDS's own project templates use for ARM7+ARM9, since the two target
+# different CPUs with different specs/crt0/linker scripts.
+ARM7ELF		:= arm7/build/dsi_arm7.elf
+
+# NOT -latomic: tried that first (the ARM946E-S/ARMv5TE has no LDREXD/STREXD,
+# so GCC emits __atomic_load_8/__atomic_exchange_4 calls for some std::atomic
+# ops -- see compat/dsi_atomic_fallback.c's own comment for the confirmed
+# call sites), but the real BlocksDS/Wonderful linker rejects it outright:
+# "ld: cannot find -latomic: Invalid argument" -- this toolchain's arm9
+# multilib does not ship one. compat/dsi_atomic_fallback.c provides the two
+# confirmed-needed symbols directly instead (compiled in via SOURCEDIRS
+# picking up "compat", see below).
+LIBS		:= -lnds9 -ldswifi9
+LIBDIRS		:= $(BLOCKSDS)/libs/libnds $(BLOCKSDS)/libs/dswifi
+
+BUILDDIR	:= build/$(NAME)
+# Objects two levels down: the sources are named relative to this directory
+# (../net/..., ../../external/...), and those ../ used to climb out of
+# build/$(NAME) into a build/net/ shared by the DSi and the plain-DS builds,
+# so building one variant after the other mixed their objects (flags, Thumb
+# vs ARM, LTO). Now each variant keeps its own: build/$(NAME)/o/net/...,
+# build/$(NAME)/external/...
+OBJDIR		:= $(BUILDDIR)/o/o
+ELF		:= build/$(NAME).elf
+DUMP		:= build/$(NAME).dump
+MAP		:= build/$(NAME).map
+ROM		:= $(NAME).nds
+
+# zlib's own CMakeLists.txt generates zconf.h from zconf.h.cmakein via CMake's
+# configure_file() into the (CMake) build directory, never the source tree --
+# there is no configure script to run for a plain Makefile build instead.
+# zconf.h.cmakein has exactly two #cmakedefine lines (grep confirms no other
+# @VAR@/#cmakedefine platform probing): Z_PREFIX (off -- the "standard"
+# unprefixed zlib, which is what every #include <zlib.h> call site here
+# expects) and Z_HAVE_UNISTD_H (on -- BlocksDS/newlib provides <unistd.h>,
+# already relied on by PosixFileSystem.cpp). `#cmakedefine FOO` becomes
+# `#define FOO` when set or a comment when not, same as CMake's own
+# configure_file() would produce for these two values. Generated into our
+# own build/ dir, same as CMake would, rather than the submodule's checked-
+# out source tree.
+# Not $(MKDIR): that variable (like $(CC)/$(CXX)) isn't assigned until
+# further down this file, and $(shell ...) runs immediately at this point
+# while the makefile is still being read, so it would have expanded to
+# nothing here -- silently turning this into a no-op that left later
+# compiles unable to find the generated zconf.h at all (confirmed against
+# the real BlocksDS toolchain in CI: "zconf.h: No such file or directory").
+$(shell mkdir -p $(BUILDDIR)/zconf && sed \
+	-e 's/#cmakedefine Z_PREFIX/\/* #undef Z_PREFIX *\//' \
+	-e 's/#cmakedefine Z_HAVE_UNISTD_H/#define Z_HAVE_UNISTD_H/' \
+	../../external/zlib/zconf.h.cmakein > $(BUILDDIR)/zconf/zconf.h)
+
+PREFIX		:= $(ARM_NONE_EABI_PATH)arm-none-eabi-
+CC		:= $(PREFIX)gcc
+CXX		:= $(PREFIX)g++
+LD		:= $(PREFIX)gcc
+OBJDUMP		:= $(PREFIX)objdump
+OBJCOPY		:= $(PREFIX)objcopy
+MKDIR		:= mkdir
+RM		:= rm -rf
+
+ifeq ($(VERBOSE),1)
+V		:=
+else
+V		:= @
+endif
+
+SOURCES_S	:= $(shell find -L $(SOURCEDIRS) -name "*.s")
+SOURCES_C	:= $(shell find -L $(SOURCEDIRS) -name "*.c")
+
+# zlib itself (see the zconf.h comment above) -- the same source list as
+# external/zlib/CMakeLists.txt's ZLIB_SRCS, minus the Windows resource files.
+SOURCES_C	+= ../../external/zlib/adler32.c \
+		   ../../external/zlib/compress.c \
+		   ../../external/zlib/crc32.c \
+		   ../../external/zlib/deflate.c \
+		   ../../external/zlib/gzclose.c \
+		   ../../external/zlib/gzlib.c \
+		   ../../external/zlib/gzread.c \
+		   ../../external/zlib/gzwrite.c \
+		   ../../external/zlib/inflate.c \
+		   ../../external/zlib/infback.c \
+		   ../../external/zlib/inftrees.c \
+		   ../../external/zlib/inffast.c \
+		   ../../external/zlib/trees.c \
+		   ../../external/zlib/uncompr.c \
+		   ../../external/zlib/zutil.c
+
+# The full common tree pulls in every platform's own backend file for each
+# family (RenderAPI_PC.cpp, RenderAPI_GX_WII.cpp, ...) since they all live
+# under src/platform alongside the DSi ones -- cmake/SourceSelection.cmake
+# excludes the other platforms' by regex per family for the same reason
+# (mcbeta_select_backend); this replicates that exclusion in make/grep terms.
+# The remote-stats exclusion mirrors mcbeta_exclude_remote_stats_sources():
+# console-local stats never instantiate the desktop synchronizer, so its
+# thread/JSON/MD5 implementation is excluded rather than compiled unreachable.
+_ALL_CPP	:= $(shell find -L $(SOURCEDIRS) -name "*.cpp")
+SOURCES_CPP	:= $(shell echo "$(_ALL_CPP)" | tr ' ' '\n' \
+		     | grep -Ev '/(RenderAPI|RenderTerrainAPI)_(PC|GL|GX_WII|GS_PS2)\.cpp$$' \
+		     | grep -Ev '/(SoundManager)_(PC|WII|PS2)\.cpp$$' \
+		     | grep -Ev '/(StorageBackend|InputBackend|LegacyControlPromptBackend|Resources|Diagnostics|GameSettingsBackend|PlatformUserSettings|Profiler|ClientProfilerBackend|ClientPlatformPolicy|ScreenshotBackend|RenderLightingProfile|TextureResidencyPolicy)_(PC|WII|PS2)\.cpp$$' \
+		     | grep -Ev '/(StatsSyncher|ThreadStatSyncherReceive|ThreadStatSyncherSend|MD5String|J_[A-Za-z0-9_]*)\.cpp$$')
+
+# Plain DS (NTR_COMPAT=1): 4 MB in all, so the code the build cannot use stays
+# out of the image -- the Wi-Fi/LAN stack (the menus are built without it, see
+# DSI_NTR_BUILD). The sounds are WAVs in the ROM's own file system.
+# NTR_NET=1 (the plain DS "net" ROM): the Wi-Fi/LAN stack and the multiplayer
+# screens stay in (DSI_NTR_NET, and the build drops NO_NETWORK); the other
+# cuts apply to both plain DS ROMs.
+NTR_NET		?= 0
+ifeq ($(NTR_COMPAT),1)
+ifeq ($(NTR_NET),1)
+DEFINES		+= -DDSI_NTR_NET=1
+SOURCES_CPP	:= $(shell echo "$(SOURCES_CPP)" | tr ' ' '\n' \
+		     | grep -Ev '(^|/)(GuiAchievements|GuiStats|GuiSlotStats[A-Za-z]*|SorterStats[A-Za-z]*|GuiTexturePacks|GuiTexturePackSlot|LegacyTexturePackOptions|RenderFish|ItemFishingRod)\.cpp$$')
+else
+SOURCES_CPP	:= $(shell echo "$(SOURCES_CPP)" | tr ' ' '\n' \
+		     | grep -Ev '^(\./)?net/(Dsi|GuiDsi)' \
+		     | grep -Ev '(^|/)(Packet[A-Za-z0-9]*|NetClientHandler|NetworkManager|NetHandler|NetLoginHandler|NetServerHandler|NetworkListenThread|NetworkMasterThread|NetworkReaderThread|NetworkWriterThread|NetworkWriterThread|NetworkReaderThread|NetworkMasterThread|NetworkListenThread|MemoryConnection|TcpConnection|ThreadLoginVerifier|ThreadConnectToServer|ThreadedConnection|PendingConnection|WorldClient|PlayerControllerMP|EntityClientPlayerMP|EntityOtherPlayerMP|GuiMultiplayer|GuiConnecting|GuiConnectFailed|GuiDisconnected|ServerData|ServerList|ThreadPollServers|ThreadPollServer)\.cpp$$' \
+		     | grep -Ev '(^|/)(GuiAchievements|GuiStats|GuiSlotStats[A-Za-z]*|SorterStats[A-Za-z]*|GuiTexturePacks|GuiTexturePackSlot|LegacyTexturePackOptions|EntityFish|RenderFish|ItemFishingRod)\.cpp$$')
+endif
+
+# Exceptions: the unwind tables and cleanup paths of C++ code that never
+# throws or catches are ~300 KB of this image. Every source with no try/catch/
+# throw of its own is built with -fno-exceptions (java/Throw.h turns the throws
+# of the shared headers into traps there). The one price: an exception that
+# passes through such a file (an out-of-memory, a corrupt save the loader
+# would have skipped) ends in std::terminate -- the crash screen -- instead of
+# a handler.
+NOEH_CPP	:= $(shell grep -L -E '(^|[^A-Za-z_])(try|catch|throw)([^A-Za-z_]|$$)' $(SOURCES_CPP) 2>/dev/null)
+$(addsuffix .o,$(addprefix $(OBJDIR)/,$(NOEH_CPP))) : CXXFLAGS += -fno-exceptions -fno-unwind-tables -fno-asynchronous-unwind-tables
+CXXFLAGS	+= -fno-threadsafe-statics
+endif
+
+# main_dsi.cpp sits directly in src/dsi/ ("." relative to this Makefile,
+# i.e. not under any of SOURCEDIRS above, which deliberately excludes "."
+# so it does not also sweep up tools/ and probe/ next to it).
+SOURCES_CPP	+= main_dsi.cpp
+
+# NO_NETWORK is gone now that DSWiFi is wired up (see the ARM7ELF comment
+# above and NetworkManager.h's own DSI_PLATFORM notes) -- GuiMultiplayer's
+# #ifndef NO_NETWORK code is live from here on. PLATFORM_LOCAL_RESOURCES_ONLY
+# is pinned to 1 explicitly below instead of being left to default off of
+# NO_NETWORK's own absence: that knob exists so ThreadDownloadResources scans
+# resources synchronously rather than spinning up a std::thread this
+# toolchain cannot actually run (see PlatformConfig.h), which is a completely
+# separate concern from Minecraft's own multiplayer socket code above and
+# must not silently flip just because NO_NETWORK did.
+#
+# MC_LOG_LEVEL=1: on real hardware there is no debugger and no serial console
+# -- platform/Log.h's McLog already writes to sd:/OptiCraft/debug.log
+# (DsiEarlyStorage.cpp calls openSessionFile(), MC_LOG_SYNC_WRITES=1 for
+# PLATFORM_DSI commits every line immediately so a hang leaves the log naming
+# the last thing that ran, not an empty buffer), but MC_LOG_LEVEL defaults to
+# 0 (silent, see Log.h) when nothing defines it -- meaning every MC_LOG_INFO/
+# DEBUG call up to now was compiled out and debug.log was empty even though
+# it existed. Level 1 (info/warning/error + boot milestones + the
+# Display_dsi.cpp heartbeat), not 2: level 2 turns on every MC_LOG_DEBUG
+# frame-diagnostic call across the whole shared engine, and with
+# MC_LOG_SYNC_WRITES committing each line to the SD card immediately, that
+# volume could by itself slow the game down enough to look like a hang --
+# exactly the ambiguity this exists to remove. Revisit once level 1's output
+# says which area needs level-2 detail.
+DEFINES		+= -D__NDS__ -D__BLOCKSDS__ -DARM9 -DNO_SOUND -DMC_LOG_LEVEL=1 \
+		   -DPLATFORM_LOCAL_RESOURCES_ONLY=1 $(EXTRA_DEFINES)
+
+ARCH		:= -mthumb -mcpu=arm946e-s+nofp
+
+# See Makefile's own comment on this -- same reasoning, same file.
+#
+# NTR_COMPAT=1 (make command line) swaps to ds_arm9.specs, the classic
+# ~4 MB NDS-compatible memory layout, instead of dsi_arm9.specs's 16 MB
+# DSi-extended one. Needed to even BOOT on real NTR-mode hardware (a plain
+# DS, or a DSi/3DS launched in NTR/67MHz-ARM9 compatibility mode): a binary
+# linked against dsi_arm9.specs places its crt0/BSS/stack in the DSi-only
+# extended WRAM region, which simply is not mapped in NTR mode -- the very
+# first startup writes to addresses that do not exist there, which is what
+# actually causes the "console just powers off" symptom (a data abort with
+# nothing on real hardware to report it), not anything this game's own code
+# does. DsiEarlyMemory.cpp's captureInitialState() already degrades
+# gracefully to whatever libnds reports as the natural heap ceiling once
+# this is set (its own comment: "on a plain NDS-compatible build/launch
+# this is a no-op") -- no code change needed there, only this.
+# Default stays dsi_arm9.specs: the extra RAM is the entire reason this
+# port exists, and this game's asset/heap budget assumes it throughout.
+# NTR_COMPAT=1 is for deliberately testing how far an NTR-mode boot gets
+# before it runs out of the ~4 MB it actually has -- expected to run out of
+# memory partway through startup, not to be a playable mode.
+NTR_COMPAT	?= 0
+ifeq ($(NTR_COMPAT),1)
+SPECS		:= $(BLOCKSDS)/sys/crts/ds_arm9.specs
+else
+SPECS		:= $(BLOCKSDS)/sys/crts/dsi_arm9.specs
+endif
+
+WARNFLAGS	:= -Wall
+
+ifeq ($(SOURCES_CPP),)
+	LIBS	+= -lc
+else
+	LIBS	+= -lstdc++ -lc
+endif
+
+INCLUDEFLAGS	:= $(foreach path,$(INCLUDEDIRS),-I$(path)) \
+		   $(foreach path,$(LIBDIRS),-I$(path)/include)
+
+LIBDIRSFLAGS	:= $(foreach path,$(LIBDIRS),-L$(path)/lib)
+
+ASFLAGS		+= -x assembler-with-cpp $(INCLUDEFLAGS) $(DEFINES) \
+		   $(ARCH) -ffunction-sections -fdata-sections \
+		   -specs=$(SPECS)
+
+# LTO was tried here and reverted. The very first real-hardware build that
+# included it (debug.log build=Oct 2 2026 19:23:25) produced a silent
+# crash/hang partway through ordinary gameplay -- heap (7778/13346KB) and
+# VRAM (466/512KB) both unremarkable right up to the last logged frame, no
+# warning or error anywhere before it, log just stops. A second run of the
+# identical build shut down cleanly ("Stopping!"), so whatever this is is
+# intermittent, not a hard per-frame cost -- consistent with LTO's more
+# aggressive whole-program inlining/codegen exposing something that this
+# tree's lower-level code (bit tricks, memcpy-based type punning, the
+# quantization/palette paths) happened to get away with when every file was
+# optimized in isolation. That build was also the first to carry the
+# cursor-decomposition shift/mask change and the empty-section mesh skip,
+# but both are small, easily-reasoned, and far less likely culprits than a
+# compiler flag that changes codegen for the entire 1100+ file tree at
+# once. LTO is the single newest, least-tested, highest-blast-radius change
+# in that build, so it is the first thing to rule out -- per this project's
+# own standing rule of always reverting the riskiest change first rather
+# than guessing. Re-adding it should wait for a dedicated test build (LTO
+# alone, nothing else new) with its own real-hardware confirmation before
+# it goes back in next to anything else.
+LTOFLAGS	:=
+# Plain DS: link-time optimisation. Merging and inlining across the whole tree
+# drops ~170 KB of code from the 4 MB image (heap 1421 -> 1626 KB in the log of
+# the first ROM that had it). The ITCM placement below renames sections with
+# objcopy, which cannot touch LTO objects, so it is skipped for them: functions
+# marked ITCM_CODE in the source keep their section attribute, the ones only
+# listed in itcm_hot.txt run from main RAM.
+ifeq ($(NTR_COMPAT),1)
+LTOFLAGS	:= -flto=auto -fno-fat-lto-objects
+endif
+
+CFLAGS		+= $(WARNFLAGS) $(INCLUDEFLAGS) $(DEFINES) \
+		   $(ARCH) $(OPT) -ffunction-sections -fdata-sections $(LTOFLAGS) \
+		   -specs=$(SPECS)
+
+# No -fno-exceptions/-fno-rtti: unlike libnds's own build, the shared engine
+# code (Minecraft.cpp and friends) uses real try/catch and dynamic_cast
+# throughout, the same as it does on PS2 and Wii (neither of which disables
+# them either -- see cmake/ps2.cmake, cmake/wii.cmake). See the DsiBringup
+# Makefile's own history for why this was tried and reverted.
+CXXFLAGS	+= $(WARNFLAGS) $(INCLUDEFLAGS) $(DEFINES) \
+		   $(ARCH) $(OPT) -ffunction-sections -fdata-sections $(LTOFLAGS) \
+		   -std=gnu++17 \
+		   -specs=$(SPECS)
+
+# CFLAGS/CXXFLAGS above already compile with -ffunction-sections
+# -fdata-sections, splitting every function/global into its own linker
+# section -- but without --gc-sections telling the LINKER to actually
+# discard the sections nothing ends up referencing, that split bought
+# nothing: every section stayed in the final binary regardless. Since
+# DsiEarlyMemory.cpp's heap-ceiling accounting starts the heap right after
+# the compiled ARM9 binary in RAM, any dead code/data this strips shrinks
+# the binary and grows real available heap by the same amount -- this is
+# the missing other half of a flag pairing that's meaningless alone.
+LDFLAGS		+= $(ARCH) $(LIBDIRSFLAGS) -Wl,-Map,$(MAP) $(DEFINES) $(LTOFLAGS) \
+		   -Wl,--gc-sections \
+		   -Wl,--start-group $(LIBS) -Wl,--end-group -specs=$(SPECS)
+
+OBJS_SOURCES	:= $(addsuffix .o,$(addprefix $(OBJDIR)/,$(SOURCES_S))) \
+		   $(addsuffix .o,$(addprefix $(OBJDIR)/,$(SOURCES_C))) \
+		   $(addsuffix .o,$(addprefix $(OBJDIR)/,$(SOURCES_CPP)))
+
+# libgcc's soft-float and divide helpers (called from everywhere on a core
+# with no FPU; ~10% of the mob tick's instruction-cache misses) copied out of
+# libgcc.a as standalone objects whose code section is renamed .itcm.text.*:
+# the linker takes the explicit object before it looks in the archive.
+# ~3.2 KB of ITCM.
+ITCM_LIBGCC_DIR		:= $(BUILDDIR)/itcm_libgcc
+ITCM_LIBGCC_OBJS	:= $(addprefix $(ITCM_LIBGCC_DIR)/,_arm_addsubdf3.o _arm_addsubsf3.o _arm_muldivsf3.o _divsi3.o)
+# The plain DS has ITCM to spare (the DSi's is full): the double multiply/
+# divide and the double->float/int conversions too (~1.4 KB), which the
+# entity and physics code calls on every tick.
+ifeq ($(NTR_COMPAT),1)
+ITCM_LIBGCC_OBJS	+= $(addprefix $(ITCM_LIBGCC_DIR)/,_arm_muldivdf3.o _arm_truncdfsf2.o _arm_fixdfsi.o)
+endif
+$(ITCM_LIBGCC_DIR)/%.o :
+	@echo "  ITCM    $(@F)"
+	@$(MKDIR) -p $(@D)
+	$(V)cd $(@D) && $(PREFIX)ar x "$$($(CC) $(ARCH) -print-libgcc-file-name)" $(@F)
+	$(V)$(OBJCOPY) --rename-section .text=.itcm.text.libgcc$* $@
+
+# libgcc's float/double comparison objects with their __aeabi_[fd]cmp*
+# entry points weakened: system/DsiFastCompare.s defines faster ones with the
+# same results (the float set in ITCM, in place of this object). Their other
+# functions (__cmpsf2, the cf* forms) are kept, in main RAM.
+WEAK_LIBGCC_DIR		:= $(BUILDDIR)/weak_libgcc
+WEAK_LIBGCC_OBJS	:= $(addprefix $(WEAK_LIBGCC_DIR)/,_arm_cmpsf2.o _arm_cmpdf2.o)
+WEAK_CMP_SYMS		:= $(foreach t,f d,$(foreach c,eq lt le ge gt,--weaken-symbol=__aeabi_$(t)cmp$(c)))
+$(WEAK_LIBGCC_DIR)/%.o :
+	@echo "  WEAKEN  $(@F)"
+	@$(MKDIR) -p $(@D)
+	$(V)cd $(@D) && $(PREFIX)ar x "$$($(CC) $(ARCH) -print-libgcc-file-name)" $(@F)
+	$(V)$(OBJCOPY) $(WEAK_CMP_SYMS) $@
+
+OBJS		:= $(OBJS_SOURCES) $(ITCM_LIBGCC_OBJS) $(WEAK_LIBGCC_OBJS)
+
+DEPS		:= $(OBJS:.o=.d)
+
+.PHONY: all clean dump sources
+
+all: $(ROM)
+
+# Prints the resolved source list without building anything -- useful in CI
+# to sanity-check the find/grep source selection before spending build time.
+sources:
+	@echo "$(SOURCES_CPP)" | tr ' ' '\n'
+
+.PHONY: $(ARM7ELF)
+$(ARM7ELF):
+	@echo "  MAKE    arm7"
+	@# The NTR and DSi ARM7 cores share arm7/build but are built with different defines and
+	@# libraries (NDS_ORIGINAL=1 drops DSWiFi and the compressor). make cannot see that, so a
+	@# DSi build that followed an NTR one linked the NTR main_arm7.o: no Wi-Fi core, and
+	@# Wifi_InitDefault never returned. A stamp names the variant the objects were built for;
+	@# when it differs the ARM7 is cleaned first.
+	$(V)variant=$(if $(filter 1,$(NTR_COMPAT)),ntr$(if $(filter 1,$(NTR_NET)),net,),dsi); \
+	  if [ "$$(cat arm7/build/.variant 2>/dev/null)" != "$$variant" ]; then $(MAKE) -C arm7 clean; fi; \
+	  $(MAKE) -C arm7 $(if $(filter 1,$(NTR_COMPAT)),NDS_ORIGINAL=1 $(if $(filter 1,$(NTR_NET)),NDS_WIFI=1,),) && mkdir -p arm7/build && echo $$variant > arm7/build/.variant
+
+$(ROM): $(ELF) $(ARM7ELF) $(GAME_ICON)
+	@echo "  NDSTOOL $@"
+	$(V)$(BLOCKSDS)/tools/ndstool/ndstool -c $@ \
+		-7 $(ARM7ELF) -9 $(ELF) \
+		-b $(GAME_ICON) "$(GAME_TITLE);$(GAME_SUBTITLE);$(GAME_AUTHOR)"
+
+$(ELF): $(OBJS)
+	@echo "  LD      $@"
+	$(V)$(LD) -o $@ $(OBJS) $(LDFLAGS)
+
+$(DUMP): $(ELF)
+	@echo "  OBJDUMP   $@"
+	$(V)$(OBJDUMP) -h -C -S $< > $@
+
+dump: $(DUMP)
+
+clean:
+	@echo "  CLEAN"
+	$(V)$(RM) $(ROM) $(DUMP) build compile_commands.json
+	$(V)$(MAKE) -C arm7 clean
+
+$(OBJDIR)/%.s.o : %.s
+	@echo "  AS      $<"
+	@$(MKDIR) -p $(@D)
+	$(V)$(CC) $(ASFLAGS) -MMD -MP -c -o $@ $<
+
+
+# The hottest chunk generation, meshing and draw-submission code in ARM mode
+# too. Thumb-1 has no long multiply (Random::next()'s 48-bit LCG step, the
+# Q16 ore-vein and heightmap math become __aeabi_lmul calls), no conditional
+# execution and only eight low registers, so these tight loops run more
+# instructions per voxel/vertex than they would in ARM; the rest of the game
+# stays Thumb for code size. Interworking is free on the ARMv5TE (BLX).
+# Not files holding ITCM_CODE functions (ARM code is larger; ITCM is 32 KB).
+# DsiGreedyMesh.cpp's makeFaceKey() is marked ITCM_CODE but inlined into its
+# only caller, so no copy of it is in ITCM either way.
+DSI_ARM_MODE_CPP := ../java/Random.cpp \
+		   ../net/minecraft/src/MapGenCaves.cpp \
+		   ../net/minecraft/src/MapGenBase.cpp \
+		   ../net/minecraft/src/MapGenStructure.cpp \
+		   ../net/minecraft/src/WorldGenMinable.cpp \
+		   ../net/minecraft/src/ChunkProviderGenerateLite.cpp \
+		   ../net/minecraft/src/Chunk.cpp \
+		   ../net/minecraft/src/ChunkCache.cpp \
+		   ../net/minecraft/src/RenderBlocks.cpp \
+		   ../net/minecraft/src/Tessellator.cpp \
+		   ../platform/RenderAPI_DSI.cpp \
+		   minecraft/WorldRendererDsi.cpp \
+		   render/DsiGreedyMesh.cpp \
+		   ../net/minecraft/src/World.cpp \
+		   ../net/minecraft/src/Block.cpp \
+		   ../net/minecraft/src/BlockFluid.cpp \
+		   ../net/minecraft/src/BlockFlowing.cpp \
+		   ../net/minecraft/src/BlockStationary.cpp \
+		   ../net/minecraft/src/NoiseGeneratorPerlin.cpp \
+		   ../net/minecraft/src/NoiseGeneratorOctaves.cpp \
+		   ../net/minecraft/src/ChunkProviderGenerate.cpp \
+		   ../net/minecraft/src/ChunkProviderGenerateDecorateLocal.cpp \
+		   ../net/minecraft/src/ChunkProviderGeneratePopulateIncremental.cpp \
+		   ../net/minecraft/src/ChunkProviderHell.cpp \
+		   ../net/minecraft/src/MapGenCavesHell.cpp \
+		   ../net/minecraft/src/BiomeDecorator.cpp \
+		   ../net/minecraft/src/WorldGenTrees.cpp \
+		   ../net/minecraft/src/WorldGenBigTree.cpp \
+		   ../net/minecraft/src/WorldGenReed.cpp \
+		   ../net/minecraft/src/WorldGenTallGrass.cpp \
+		   ../net/minecraft/src/WorldGenFlowers.cpp \
+		   ../net/minecraft/src/WorldGenLakes.cpp \
+		   ../net/minecraft/src/WorldGenLiquids.cpp \
+		   ../net/minecraft/src/WorldGenGlowStone1.cpp \
+		   ../net/minecraft/src/WorldGenGlowStone2.cpp \
+		   ../net/minecraft/src/WorldGenFire.cpp \
+		   ../net/minecraft/src/WorldChunkManagerFast.cpp \
+		   ../net/minecraft/src/WorldChunkManager.cpp \
+		   ../net/minecraft/src/BiomeGenBase.cpp \
+		   ../net/minecraft/src/ExtendedBlockStorage.cpp \
+		   ../platform/world/ChunkLocalDecorationTarget.cpp \
+		   ../platform/world/LightingDirtyRegions.cpp \
+		   ../platform/world/LightingQueueCellSet.cpp \
+		   render/DsiSectionVisibility.cpp \
+		   render/DsiSectionOcclusion.cpp \
+		   render/DsiDepthOcclusion.cpp \
+		   render/DsiBlockRenderInfo.cpp \
+		   render/DsiWaterMerge.cpp \
+		   ../net/minecraft/src/MapGenStructure.cpp \
+		   ../net/minecraft/src/RenderGlobal.cpp \
+		   minecraft/RenderGlobalDsi.cpp \
+		   ../net/minecraft/src/Frustrum.cpp \
+		   ../net/minecraft/src/ClippingHelper.cpp \
+		   ../net/minecraft/src/ClippingHelperImpl.cpp \
+		   ../net/minecraft/src/GenLayer.cpp \
+		   ../net/minecraft/src/GenLayerAddIsland.cpp \
+		   ../net/minecraft/src/GenLayerAddMushroomIsland.cpp \
+		   ../net/minecraft/src/GenLayerAddSnow.cpp \
+		   ../net/minecraft/src/GenLayerBiome.cpp \
+		   ../net/minecraft/src/GenLayerFuzzyZoom.cpp \
+		   ../net/minecraft/src/GenLayerHills.cpp \
+		   ../net/minecraft/src/GenLayerIsland.cpp \
+		   ../net/minecraft/src/GenLayerRiver.cpp \
+		   ../net/minecraft/src/GenLayerRiverInit.cpp \
+		   ../net/minecraft/src/GenLayerRiverMix.cpp \
+		   ../net/minecraft/src/GenLayerShore.cpp \
+		   ../net/minecraft/src/GenLayerSmooth.cpp \
+		   ../net/minecraft/src/GenLayerSwampRivers.cpp \
+		   ../net/minecraft/src/GenLayerVoronoiZoom.cpp \
+		   ../net/minecraft/src/GenLayerZoom.cpp \
+		   ../net/minecraft/src/IntCache.cpp
+# Java 1.2.5 worlds' own generation and decoration (ravines at the full
+# radius, the trilinear fill, structures, the biome decorators' trees,
+# mushrooms, clay, vines...): ARM too -- their float and 64-bit seed math
+# was the Thumb part of a Java chunk.
+DSI_ARM_MODE_CPP += ../net/minecraft/src/ChunkProviderGenerateJava.cpp \
+		   ../net/minecraft/src/MapGenRavine.cpp \
+		   ../net/minecraft/src/MapGenMineshaft.cpp \
+		   ../net/minecraft/src/MapGenStronghold.cpp \
+		   ../net/minecraft/src/MapGenVillage.cpp \
+		   ../net/minecraft/src/StructureComponent.cpp \
+		   ../net/minecraft/src/StructureBoundingBox.cpp \
+		   ../net/minecraft/src/StructureStart.cpp \
+		   ../net/minecraft/src/SpawnerAnimals.cpp \
+		   ../net/minecraft/src/WorldGenBigMushroom.cpp \
+		   ../net/minecraft/src/WorldGenCactus.cpp \
+		   ../net/minecraft/src/WorldGenClay.cpp \
+		   ../net/minecraft/src/WorldGenDeadBush.cpp \
+		   ../net/minecraft/src/WorldGenDungeons.cpp \
+		   ../net/minecraft/src/WorldGenForest.cpp \
+		   ../net/minecraft/src/WorldGenHugeTrees.cpp \
+		   ../net/minecraft/src/WorldGenPumpkin.cpp \
+		   ../net/minecraft/src/WorldGenSand.cpp \
+		   ../net/minecraft/src/WorldGenShrub.cpp \
+		   ../net/minecraft/src/WorldGenSwamp.cpp \
+		   ../net/minecraft/src/WorldGenTaiga1.cpp \
+		   ../net/minecraft/src/WorldGenTaiga2.cpp \
+		   ../net/minecraft/src/WorldGenVines.cpp \
+		   ../net/minecraft/src/WorldGenWaterlily.cpp
+# The Java 1.2.5 biome layers (GenLayer*, DSi only: the plain DS has no Java
+# terrain): their LCG is 64-bit (initChunkSeed()/nextInt()), which in Thumb is
+# an __aeabi_lmul call per multiply -- ~97k calls a chunk, a quarter of a Java
+# chunk's instructions in the ARM-emulated lab. ARM does it inline (UMULL+MLA).
+# World and the fluid blocks: block reads and fluid flow (lava springs of the
+# Nether, water in the overworld) -- an ARM-emulated lava spring cost 34%
+# fewer instructions than in Thumb. Then terrain and Nether generation (noise,
+# decoration, structures, lighting queues), the section visibility and
+# occlusion, and the per-frame scheduler/frustum: 1-5% fewer instructions
+# each (Nether generation -5.4%), same output.
+# ARM code is ~30% larger than Thumb: the NTR build (4 MB for everything) keeps
+# these in Thumb with the rest.
+ifneq ($(NTR_COMPAT),1)
+$(addsuffix .o,$(addprefix $(OBJDIR)/,$(DSI_ARM_MODE_CPP))) : CXXFLAGS += -marm
+endif
+
+# NTR builds everything with -Os for the 4 MB budget; the loops that decide how
+# fast terrain generates and meshes are the exception: -O2 (still Thumb) trades
+# a few KB of code for fewer cycles per voxel. Later flag wins over -Os.
+ifeq ($(NTR_COMPAT),1)
+NTR_FAST_CPP := ../java/Random.cpp \
+		   ../net/minecraft/src/NoiseGeneratorPerlin.cpp \
+		   ../net/minecraft/src/NoiseGeneratorOctaves.cpp \
+		   ../net/minecraft/src/ChunkProviderGenerateLite.cpp \
+		   ../net/minecraft/src/ChunkCache.cpp \
+		   ../net/minecraft/src/Chunk.cpp \
+		   ../net/minecraft/src/ExtendedBlockStorage.cpp \
+		   render/DsiGreedyMesh.cpp
+$(addsuffix .o,$(addprefix $(OBJDIR)/,$(NTR_FAST_CPP))) : CXXFLAGS += -O2
+# ...and the terrain generation that does 64-bit integer arithmetic per sample
+# in ARM mode: Thumb-1 has no long multiply, so the fixed-point noise
+# (NoiseGeneratorOctaves: 62 __aeabi_lmul call sites), the heightmap columns
+# and blend (35 + 24), the ore veins and the 48-bit Random LCG (one widening
+# multiply per draw, ~32k draws a chunk in BiomeReplace's bedrock pass) all
+# called a library routine for every multiply. ARM does each one inline
+# (UMULL/SMULL). Only these few files: ARM code is ~30% larger.
+NTR_ARM_CPP := ../java/Random.cpp \
+		   ../net/minecraft/src/NoiseGeneratorPerlin.cpp \
+		   ../net/minecraft/src/NoiseGeneratorOctaves.cpp \
+		   ../net/minecraft/src/ChunkProviderGenerateLite.cpp \
+		   ../net/minecraft/src/WorldGenMinable.cpp
+# The rest of the per-chunk and per-section work in ARM too (RAM was the
+# reason to keep it Thumb; CPU time comes first now): the chunk import and
+# skylight, the decoration (trees, grass, flowers, reeds, sand, caves) and its
+# target, the block reads, the section build (renderer step, tessellator,
+# per-block renderer, render info, visibility, water merge) and the entity
+# physics. Files with ITCM_CODE functions stay Thumb (DsiGreedyMesh.cpp,
+# MathHelper.cpp, AxisAlignedBB.cpp: ARM would grow ITCM); their hot parts
+# are ARM already (PLATFORM_NTR_HOT_CODE).
+NTR_ARM_CPP += ../net/minecraft/src/Chunk.cpp \
+		   ../platform/world/ChunkLocalDecorationTarget.cpp \
+		   ../net/minecraft/src/BiomeDecorator.cpp \
+		   ../net/minecraft/src/WorldGenTrees.cpp \
+		   ../net/minecraft/src/WorldGenReed.cpp \
+		   ../net/minecraft/src/WorldGenTallGrass.cpp \
+		   ../net/minecraft/src/WorldGenFlowers.cpp \
+		   ../net/minecraft/src/WorldGenSand.cpp \
+		   ../net/minecraft/src/ChunkProviderGenerate.cpp \
+		   ../net/minecraft/src/ChunkProviderGenerateDecorateLocal.cpp \
+		   ../net/minecraft/src/ChunkProviderGeneratePopulateIncremental.cpp \
+		   ../net/minecraft/src/MapGenCaves.cpp \
+		   ../net/minecraft/src/MapGenBase.cpp \
+		   ../net/minecraft/src/World.cpp \
+		   ../net/minecraft/src/ChunkCache.cpp \
+		   ../net/minecraft/src/ExtendedBlockStorage.cpp \
+		   minecraft/WorldRendererDsi.cpp \
+		   ../net/minecraft/src/Tessellator.cpp \
+		   ../net/minecraft/src/RenderBlocks.cpp \
+		   render/DsiBlockRenderInfo.cpp \
+		   render/DsiSectionVisibility.cpp \
+		   render/DsiWaterMerge.cpp \
+		   ../net/minecraft/src/Entity.cpp \
+		   ../net/minecraft/src/EntityLiving.cpp \
+		   ../net/minecraft/src/BiomeGenBase.cpp \
+		   ../net/minecraft/src/WorldChunkManagerFast.cpp \
+		   ../platform/world/PlatformBlockCollisionSweeper.cpp \
+		   render/DsiGreedyMesh.cpp \
+		   ../net/minecraft/src/MathHelper.cpp \
+		   ../net/minecraft/src/AxisAlignedBB.cpp
+# The per-frame render path too: GX submission and frustum tests (64-bit
+# plane sums: a libgcc call per multiply in Thumb), the section scheduler,
+# frustum and occlusion, render lists, camera/fog, the HUD (hotbar,
+# minimap) and the mob models, plus the mob AI task loop (+32 KB: the
+# chunk loading felt slower without them, user report).
+NTR_ARM_CPP += ../platform/RenderAPI_DSI.cpp \
+		   ../net/minecraft/src/RenderGlobal.cpp \
+		   minecraft/RenderGlobalDsi.cpp \
+		   ../net/minecraft/src/Frustrum.cpp \
+		   ../net/minecraft/src/ClippingHelperImpl.cpp \
+		   render/DsiSectionOcclusion.cpp \
+		   render/DsiDepthOcclusion.cpp \
+		   minecraft/RenderList.cpp \
+		   ../net/minecraft/src/EntityRenderer.cpp \
+		   ../net/minecraft/src/GuiIngame.cpp \
+		   minecraft/DsiBottomHotbar.cpp \
+		   ../net/minecraft/src/ModelRenderer.cpp \
+		   ../net/minecraft/src/RenderLiving.cpp \
+		   ../net/minecraft/src/Render.cpp \
+		   ../net/minecraft/src/EntityAITasks.cpp
+$(addsuffix .o,$(addprefix $(OBJDIR)/,$(NTR_ARM_CPP))) : CXXFLAGS += -marm
+endif
+
+$(OBJDIR)/%.c.o : %.c
+	@echo "  CC      $<"
+	@$(MKDIR) -p $(@D)
+	$(V)$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+# Hot functions into ITCM (itcm_hot.txt, one mangled name per line). The 8 KB
+# instruction cache is far smaller than the ~60 KB of code one mob tick walks
+# through, so a cache model of the mob tick missed on ~13% of line fetches and
+# spent about half its cycles on those misses; ITCM never misses and only ~4 KB
+# of its 32 KB was in use. Renaming a function's own -ffunction-sections
+# section to .itcm.text.<name> is all the linker script (*(.itcm.*)) needs.
+ITCM_LIST	:= itcm_hot.txt
+ITCM_ARGS	:= $(BUILDDIR)/itcm_rename.args
+$(ITCM_ARGS) : $(ITCM_LIST)
+	@$(MKDIR) -p $(@D)
+	$(V)sed 's|.*|--rename-section=.text.&=.itcm.text.&|' $< > $@
+
+$(OBJDIR)/%.cpp.o : %.cpp $(ITCM_ARGS)
+	@echo "  CXX     $<"
+	@$(MKDIR) -p $(@D)
+	$(V)$(CXX) $(CXXFLAGS) -MMD -MP -c -o $@ $<
+	$(if $(findstring flto,$(LTOFLAGS)),,$(V)$(OBJCOPY) @$(ITCM_ARGS) $@)
+
+-include $(DEPS)

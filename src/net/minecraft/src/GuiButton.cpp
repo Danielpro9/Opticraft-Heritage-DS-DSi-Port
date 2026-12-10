@@ -1,0 +1,119 @@
+#include "GuiButton.h"
+#include "dsi/minecraft/DsiBottomCanvas.h"
+#include "FontRenderer.h"
+#include "RenderEngine.h"
+#include "Minecraft.h"
+#include "platform/RenderAPI.h"
+
+GuiButton::GuiButton(int_t id_, int_t x, int_t y, const std::string &text)
+	: GuiButton(id_, x, y, 200, 20, text)
+{
+}
+
+GuiButton::GuiButton(int_t id_, int_t x, int_t y, int_t w, int_t h, const std::string &text)
+	: width(w)
+	, height(h)
+	, xPosition(x)
+	, yPosition(y)
+	, displayString(text)
+	, id(id_)
+	, enabled(true)
+	, enabled2(true)
+	, keyboardSelected(false)
+{
+}
+
+int_t GuiButton::getHoverState(bool hovered)
+{
+	int_t state = 1;
+	if (!enabled)
+	{
+		state = 0;
+	}
+	else if (hovered)
+	{
+		state = 2;
+	}
+	return state;
+}
+
+void GuiButton::drawButton(Minecraft *mc, int_t mouseX, int_t mouseY)
+{
+	if (!enabled2) return;
+
+	FontRenderer *fontrenderer = mc->fontRenderer;
+	// Cached rather than looked up fresh every frame -- drawButton() runs once
+	// per visible button per frame, so a screen with several buttons (any
+	// pause/options screen) was paying for one std::string temporary + hash-
+	// map lookup (RenderEngine::getTexture()) per button, every frame. One
+	// static id here is correct across every GuiButton instance: they all
+	// bind this same texture.
+	static CachedTextureId cachedButtonTextureId;
+	const int_t buttonTexture = cachedButtonTextureId.get(mc->renderEngine, "/gui/gui.png");
+	renderBindTexture(buttonTexture);
+#ifdef DSI_PLATFORM
+	renderReissueBoundTexture();
+#endif
+	renderColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+	bool hovered = keyboardSelected || (mouseX >= xPosition && mouseY >= yPosition
+	            && mouseX < xPosition + width && mouseY < yPosition + height);
+	int_t k = getHoverState(hovered);
+#ifdef DSI_PLATFORM
+	if (dsiBottomCanvasActive())
+	{
+		// On the bottom screen the sheet is named, not "whatever is bound": a bind that
+		// had not taken left the font sheet as the button, which drew its glyphs
+		// stretched across it.
+		if (buttonTexture > 0)
+		{
+			dsiBottomCanvasTexScaled(static_cast<int>(buttonTexture), xPosition, yPosition, width / 2, height,
+				0, 46 + k * 20, width / 2, height, false);
+			dsiBottomCanvasTexScaled(static_cast<int>(buttonTexture), xPosition + width / 2, yPosition,
+				width - width / 2, height, 200 - width / 2, 46 + k * 20, width / 2, height, false);
+		}
+		else
+			dsiBottomCanvasFill(xPosition, yPosition, xPosition + width, yPosition + height, 0xff606060u);
+	}
+	else
+#endif
+	{
+		drawTexturedModalRect(xPosition,              yPosition, 0,               46 + k * 20, width / 2,       height);
+		drawTexturedModalRect(xPosition + width / 2,  yPosition, 200 - width / 2, 46 + k * 20, width / 2,       height);
+	}
+	mouseDragged(mc, mouseX, mouseY);
+
+	if (cachedWidthString != displayString)
+	{
+		cachedWidthString = displayString;
+		cachedWidth = fontrenderer->getStringWidth(displayString);
+	}
+	int_t color;
+	if (!enabled)
+		color = 0xffa0a0a0;
+	else if (hovered)
+		color = 0xffffa0;
+	else
+		color = 0xe0e0e0;
+	fontrenderer->drawStringWithShadow(displayString,
+		(xPosition + width / 2) - cachedWidth / 2, yPosition + (height - 8) / 2, color);
+}
+
+void GuiButton::mouseDragged(Minecraft *mc, int_t mouseX, int_t mouseY)
+{
+}
+
+void GuiButton::mouseReleased(int_t mouseX, int_t mouseY)
+{
+}
+
+bool GuiButton::mousePressed(Minecraft *mc, int_t mouseX, int_t mouseY)
+{
+	return enabled && enabled2
+	    && mouseX >= xPosition && mouseY >= yPosition
+	    && mouseX < xPosition + width && mouseY < yPosition + height;
+}
+
+void GuiButton::setKeyboardSelected(bool selected)
+{
+	keyboardSelected = selected;
+}

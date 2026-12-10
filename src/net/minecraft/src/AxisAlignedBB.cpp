@@ -1,0 +1,397 @@
+#include "AxisAlignedBB.h"
+
+#include <cstdint>
+#include <cstring>
+
+#include "Vec3D.h"
+#include "MovingObjectPosition.h"
+#include "platform/PlatformCompat.h"
+
+#ifdef DSI_PLATFORM
+namespace
+{
+// A finite IEEE double, as a signed 64-bit integer that orders the same way:
+// the bit pattern of a non-negative double already counts up with its value,
+// a negative one counts up with its magnitude, so it is negated (and -0.0
+// lands on 0, equal to +0.0). Comparing two of these is a few integer
+// instructions; a double comparison on this FPU-less ARM9 is a libgcc call
+// (__aeabi_cdcmple and friends) -- six of them per intersectsWith(), which
+// every entity runs against every other nearby one each tick (collision
+// pushes, AI searches): ~1.5% of all CPU time in log e82088c3. Bounding
+// boxes never hold NaN.
+inline std::int64_t dsiOrderKey(double value)
+{
+	std::uint64_t bits;
+	std::memcpy(&bits, &value, sizeof(bits));
+	return (bits >> 63) != 0 ? -static_cast<std::int64_t>(bits & 0x7FFFFFFFFFFFFFFFull)
+	                         : static_cast<std::int64_t>(bits);
+}
+
+// otherMax <= selfMin || otherMin >= selfMax: the two boxes do not overlap on
+// this axis.
+inline bool dsiApart(double otherMax, double otherMin, double selfMin, double selfMax)
+{
+	return dsiOrderKey(otherMax) <= dsiOrderKey(selfMin) || dsiOrderKey(otherMin) >= dsiOrderKey(selfMax);
+}
+}
+#endif
+
+#include <memory>
+#include <vector>
+
+AxisAlignedBB AxisAlignedBB::pool[AxisAlignedBB::POOL_SIZE];
+int_t AxisAlignedBB::numBoundingBoxesInUse = 0;
+
+// Java relied on GC when the temporary AABB pool overflowed. In C++, returning
+// new objects from getBoundingBoxFromPool() leaked them. Keep overflow objects
+// owned here and reuse them after clearBoundingBoxPool().
+static std::vector<std::unique_ptr<AxisAlignedBB>> g_axisAlignedBBOverflowPool;
+
+AxisAlignedBB *AxisAlignedBB::getBoundingBox(double d, double d1, double d2, double d3, double d4, double d5)
+{
+	return new AxisAlignedBB(d, d1, d2, d3, d4, d5);
+}
+
+// See Vec3D::initialize(): the overflow is cut back to what the ticks lately
+// needed instead of staying at the largest burst ever seen.
+static std::size_t g_aabbRecentPeak = 0;
+
+void AxisAlignedBB::clearBoundingBoxPool()
+{
+	const std::size_t used = numBoundingBoxesInUse > POOL_SIZE
+		? static_cast<std::size_t>(numBoundingBoxesInUse - POOL_SIZE) : 0;
+	numBoundingBoxesInUse = 0;
+	const std::size_t decayed = g_aabbRecentPeak - (g_aabbRecentPeak >> 4);
+	g_aabbRecentPeak = used > decayed ? used : decayed;
+	if (g_axisAlignedBBOverflowPool.size() > g_aabbRecentPeak + 64)
+	{
+		g_axisAlignedBBOverflowPool.resize(g_aabbRecentPeak);
+		if (g_axisAlignedBBOverflowPool.capacity() > 2 * g_axisAlignedBBOverflowPool.size() + 64)
+			g_axisAlignedBBOverflowPool.shrink_to_fit();
+	}
+}
+
+void AxisAlignedBB::trimBoundingBoxPool()
+{
+	numBoundingBoxesInUse = 0;
+	g_aabbRecentPeak = 0;
+	g_axisAlignedBBOverflowPool.clear();
+	g_axisAlignedBBOverflowPool.shrink_to_fit();
+}
+
+AxisAlignedBB *AxisAlignedBB::getBoundingBoxFromPool(double d, double d1, double d2, double d3, double d4, double d5)
+{
+	int_t index = numBoundingBoxesInUse++;
+	if (index < POOL_SIZE)
+		return pool[index].setBounds(d, d1, d2, d3, d4, d5);
+
+	size_t overflowIndex = static_cast<size_t>(index - POOL_SIZE);
+	if (overflowIndex >= g_axisAlignedBBOverflowPool.size())
+		g_axisAlignedBBOverflowPool.emplace_back(new AxisAlignedBB(d, d1, d2, d3, d4, d5));
+	return g_axisAlignedBBOverflowPool[overflowIndex]->setBounds(d, d1, d2, d3, d4, d5);
+}
+
+AxisAlignedBB::AxisAlignedBB(double d, double d1, double d2, double d3, double d4, double d5)
+{
+	minX = d;
+	minY = d1;
+	minZ = d2;
+	maxX = d3;
+	maxY = d4;
+	maxZ = d5;
+}
+
+AxisAlignedBB *AxisAlignedBB::setBounds(double d, double d1, double d2, double d3, double d4, double d5)
+{
+	minX = d;
+	minY = d1;
+	minZ = d2;
+	maxX = d3;
+	maxY = d4;
+	maxZ = d5;
+	return this;
+}
+
+AxisAlignedBB *AxisAlignedBB::addCoord(double d, double d1, double d2)
+{
+	double d3 = minX;
+	double d4 = minY;
+	double d5 = minZ;
+	double d6 = maxX;
+	double d7 = maxY;
+	double d8 = maxZ;
+	if (d < 0.0)
+		d3 += d;
+	if (d > 0.0)
+		d6 += d;
+	if (d1 < 0.0)
+		d4 += d1;
+	if (d1 > 0.0)
+		d7 += d1;
+	if (d2 < 0.0)
+		d5 += d2;
+	if (d2 > 0.0)
+		d8 += d2;
+	return getBoundingBoxFromPool(d3, d4, d5, d6, d7, d8);
+}
+
+AxisAlignedBB *AxisAlignedBB::expand(double d, double d1, double d2)
+{
+	double d3 = minX - d;
+	double d4 = minY - d1;
+	double d5 = minZ - d2;
+	double d6 = maxX + d;
+	double d7 = maxY + d1;
+	double d8 = maxZ + d2;
+	return getBoundingBoxFromPool(d3, d4, d5, d6, d7, d8);
+}
+
+AxisAlignedBB *AxisAlignedBB::contract(double d, double d1, double d2)
+{
+	double d3 = minX + d;
+	double d4 = minY + d1;
+	double d5 = minZ + d2;
+	double d6 = maxX - d;
+	double d7 = maxY - d1;
+	double d8 = maxZ - d2;
+	return getBoundingBoxFromPool(d3, d4, d5, d6, d7, d8);
+}
+
+AxisAlignedBB *AxisAlignedBB::getOffsetBoundingBox(double d, double d1, double d2)
+{
+	return getBoundingBoxFromPool(minX + d, minY + d1, minZ + d2, maxX + d, maxY + d1, maxZ + d2);
+}
+
+// DSi only (PLATFORM_FAST_CODE is a no-op everywhere else): these four are
+// the per-axis/per-block collision tests World::getCollidingBoundingBoxes()'s
+// callers (Entity::moveFlying()/moveEntity()) run once per colliding AABB per
+// axis step, for every moving entity, every tick -- a player falling or
+// walking through even a couple of blocks' worth of terrain calls these far
+// more often per tick than MathHelper::sin()/cos() above, the same ITCM
+// rationale that already justified those two. All four are small (a handful
+// of branches and double compares, no loops, no calls out) and already
+// non-virtual, matching what fastSqrtApprox()'s own comment calls out as
+// what actually qualifies for this.
+PLATFORM_FAST_CODE double AxisAlignedBB::calculateXOffset(AxisAlignedBB *axisalignedbb, double d)
+{
+#ifdef DSI_PLATFORM
+	if (dsiApart(axisalignedbb->maxY, axisalignedbb->minY, minY, maxY) ||
+	    dsiApart(axisalignedbb->maxZ, axisalignedbb->minZ, minZ, maxZ))
+		return d;
+#else
+	if (axisalignedbb->maxY <= minY || axisalignedbb->minY >= maxY)
+		return d;
+	if (axisalignedbb->maxZ <= minZ || axisalignedbb->minZ >= maxZ)
+		return d;
+#endif
+	if (d > 0.0 && axisalignedbb->maxX <= minX)
+	{
+		double d1 = minX - axisalignedbb->maxX;
+		if (d1 < d)
+			d = d1;
+	}
+	if (d < 0.0 && axisalignedbb->minX >= maxX)
+	{
+		double d2 = maxX - axisalignedbb->minX;
+		if (d2 > d)
+			d = d2;
+	}
+	return d;
+}
+
+PLATFORM_FAST_CODE double AxisAlignedBB::calculateYOffset(AxisAlignedBB *axisalignedbb, double d)
+{
+#ifdef DSI_PLATFORM
+	if (dsiApart(axisalignedbb->maxX, axisalignedbb->minX, minX, maxX) ||
+	    dsiApart(axisalignedbb->maxZ, axisalignedbb->minZ, minZ, maxZ))
+		return d;
+#else
+	if (axisalignedbb->maxX <= minX || axisalignedbb->minX >= maxX)
+		return d;
+	if (axisalignedbb->maxZ <= minZ || axisalignedbb->minZ >= maxZ)
+		return d;
+#endif
+	if (d > 0.0 && axisalignedbb->maxY <= minY)
+	{
+		double d1 = minY - axisalignedbb->maxY;
+		if (d1 < d)
+			d = d1;
+	}
+	if (d < 0.0 && axisalignedbb->minY >= maxY)
+	{
+		double d2 = maxY - axisalignedbb->minY;
+		if (d2 > d)
+			d = d2;
+	}
+	return d;
+}
+
+PLATFORM_FAST_CODE double AxisAlignedBB::calculateZOffset(AxisAlignedBB *axisalignedbb, double d)
+{
+#ifdef DSI_PLATFORM
+	if (dsiApart(axisalignedbb->maxX, axisalignedbb->minX, minX, maxX) ||
+	    dsiApart(axisalignedbb->maxY, axisalignedbb->minY, minY, maxY))
+		return d;
+#else
+	if (axisalignedbb->maxX <= minX || axisalignedbb->minX >= maxX)
+		return d;
+	if (axisalignedbb->maxY <= minY || axisalignedbb->minY >= maxY)
+		return d;
+#endif
+	if (d > 0.0 && axisalignedbb->maxZ <= minZ)
+	{
+		double d1 = minZ - axisalignedbb->maxZ;
+		if (d1 < d)
+			d = d1;
+	}
+	if (d < 0.0 && axisalignedbb->minZ >= maxZ)
+	{
+		double d2 = maxZ - axisalignedbb->minZ;
+		if (d2 > d)
+			d = d2;
+	}
+	return d;
+}
+
+// Called from World::getCollidingBoundingBoxes()'s own block-AABB scan (once
+// per candidate block per query) on top of the three call sites above, so it
+// shares their ITCM rationale.
+
+PLATFORM_FAST_CODE bool AxisAlignedBB::intersectsWith(AxisAlignedBB *axisalignedbb)
+{
+#ifdef DSI_PLATFORM
+	if (dsiOrderKey(axisalignedbb->maxX) <= dsiOrderKey(minX) || dsiOrderKey(axisalignedbb->minX) >= dsiOrderKey(maxX))
+		return false;
+	if (dsiOrderKey(axisalignedbb->maxY) <= dsiOrderKey(minY) || dsiOrderKey(axisalignedbb->minY) >= dsiOrderKey(maxY))
+		return false;
+	return dsiOrderKey(axisalignedbb->maxZ) > dsiOrderKey(minZ) && dsiOrderKey(axisalignedbb->minZ) < dsiOrderKey(maxZ);
+#endif
+	if (axisalignedbb->maxX <= minX || axisalignedbb->minX >= maxX)
+		return false;
+	if (axisalignedbb->maxY <= minY || axisalignedbb->minY >= maxY)
+		return false;
+	return axisalignedbb->maxZ > minZ && axisalignedbb->minZ < maxZ;
+}
+
+AxisAlignedBB *AxisAlignedBB::offset(double d, double d1, double d2)
+{
+	minX += d;
+	minY += d1;
+	minZ += d2;
+	maxX += d;
+	maxY += d1;
+	maxZ += d2;
+	return this;
+}
+
+bool AxisAlignedBB::isVecInside(Vec3D *vec3d)
+{
+	if (vec3d->xCoord <= minX || vec3d->xCoord >= maxX)
+		return false;
+	if (vec3d->yCoord <= minY || vec3d->yCoord >= maxY)
+		return false;
+	return vec3d->zCoord > minZ && vec3d->zCoord < maxZ;
+}
+
+double AxisAlignedBB::getAverageEdgeLength()
+{
+	double d = maxX - minX;
+	double d1 = maxY - minY;
+	double d2 = maxZ - minZ;
+	return (d + d1 + d2) / 3.0;
+}
+
+AxisAlignedBB *AxisAlignedBB::copy()
+{
+	return getBoundingBoxFromPool(minX, minY, minZ, maxX, maxY, maxZ);
+}
+
+MovingObjectPosition *AxisAlignedBB::calculateIntercept(Vec3D *vec3d, Vec3D *vec3d1)
+{
+	Vec3D *vec3d2 = vec3d->getIntermediateWithXValue(vec3d1, minX);
+	Vec3D *vec3d3 = vec3d->getIntermediateWithXValue(vec3d1, maxX);
+	Vec3D *vec3d4 = vec3d->getIntermediateWithYValue(vec3d1, minY);
+	Vec3D *vec3d5 = vec3d->getIntermediateWithYValue(vec3d1, maxY);
+	Vec3D *vec3d6 = vec3d->getIntermediateWithZValue(vec3d1, minZ);
+	Vec3D *vec3d7 = vec3d->getIntermediateWithZValue(vec3d1, maxZ);
+	if (!isVecInYZ(vec3d2))
+		vec3d2 = nullptr;
+	if (!isVecInYZ(vec3d3))
+		vec3d3 = nullptr;
+	if (!isVecInXZ(vec3d4))
+		vec3d4 = nullptr;
+	if (!isVecInXZ(vec3d5))
+		vec3d5 = nullptr;
+	if (!isVecInXY(vec3d6))
+		vec3d6 = nullptr;
+	if (!isVecInXY(vec3d7))
+		vec3d7 = nullptr;
+	Vec3D *vec3d8 = nullptr;
+	if (vec3d2 != nullptr && (vec3d8 == nullptr || vec3d->squareDistanceTo(vec3d2) < vec3d->squareDistanceTo(vec3d8)))
+		vec3d8 = vec3d2;
+	if (vec3d3 != nullptr && (vec3d8 == nullptr || vec3d->squareDistanceTo(vec3d3) < vec3d->squareDistanceTo(vec3d8)))
+		vec3d8 = vec3d3;
+	if (vec3d4 != nullptr && (vec3d8 == nullptr || vec3d->squareDistanceTo(vec3d4) < vec3d->squareDistanceTo(vec3d8)))
+		vec3d8 = vec3d4;
+	if (vec3d5 != nullptr && (vec3d8 == nullptr || vec3d->squareDistanceTo(vec3d5) < vec3d->squareDistanceTo(vec3d8)))
+		vec3d8 = vec3d5;
+	if (vec3d6 != nullptr && (vec3d8 == nullptr || vec3d->squareDistanceTo(vec3d6) < vec3d->squareDistanceTo(vec3d8)))
+		vec3d8 = vec3d6;
+	if (vec3d7 != nullptr && (vec3d8 == nullptr || vec3d->squareDistanceTo(vec3d7) < vec3d->squareDistanceTo(vec3d8)))
+		vec3d8 = vec3d7;
+	if (vec3d8 == nullptr)
+		return nullptr;
+	byte_t byte0 = -1;
+	if (vec3d8 == vec3d2)
+		byte0 = 4;
+	if (vec3d8 == vec3d3)
+		byte0 = 5;
+	if (vec3d8 == vec3d4)
+		byte0 = 0;
+	if (vec3d8 == vec3d5)
+		byte0 = 1;
+	if (vec3d8 == vec3d6)
+		byte0 = 2;
+	if (vec3d8 == vec3d7)
+		byte0 = 3;
+	return new MovingObjectPosition(0, 0, 0, byte0, vec3d8);
+}
+
+bool AxisAlignedBB::isVecInYZ(Vec3D *vec3d)
+{
+	if (vec3d == nullptr)
+		return false;
+	else
+		return vec3d->yCoord >= minY && vec3d->yCoord <= maxY && vec3d->zCoord >= minZ && vec3d->zCoord <= maxZ;
+}
+
+bool AxisAlignedBB::isVecInXZ(Vec3D *vec3d)
+{
+	if (vec3d == nullptr)
+		return false;
+	else
+		return vec3d->xCoord >= minX && vec3d->xCoord <= maxX && vec3d->zCoord >= minZ && vec3d->zCoord <= maxZ;
+}
+
+bool AxisAlignedBB::isVecInXY(Vec3D *vec3d)
+{
+	if (vec3d == nullptr)
+		return false;
+	else
+		return vec3d->xCoord >= minX && vec3d->xCoord <= maxX && vec3d->yCoord >= minY && vec3d->yCoord <= maxY;
+}
+
+void AxisAlignedBB::setBB(AxisAlignedBB *axisalignedbb)
+{
+	minX = axisalignedbb->minX;
+	minY = axisalignedbb->minY;
+	minZ = axisalignedbb->minZ;
+	maxX = axisalignedbb->maxX;
+	maxY = axisalignedbb->maxY;
+	maxZ = axisalignedbb->maxZ;
+}
+
+jstring AxisAlignedBB::toString()
+{
+	return "box[" + String::toString(minX) + ", " + String::toString(minY) + ", " + String::toString(minZ) + " -> " + String::toString(maxX) + ", " + String::toString(maxY) + ", " + String::toString(maxZ) + "]";
+}

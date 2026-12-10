@@ -1,0 +1,152 @@
+#pragma once
+
+#include <cstddef>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <condition_variable>
+#include <string>
+#include <thread>
+#include <vector>
+#include <atomic>
+#include <iosfwd>
+
+#include "platform/Thread.h"
+
+#include "java/Type.h"
+
+#ifdef DSI_PLATFORM
+#include "dsi/net/DsiNetworkSocket.h"
+#include "dsi/net/DsiPacketStream.h"
+#endif
+
+namespace JavaNetwork
+{
+class Socket;
+}
+
+class NetHandler;
+class Packet;
+
+// net.minecraft.src.NetworkManager
+class NetworkManager
+{
+public:
+#ifdef DSI_PLATFORM
+	// Called every rendered frame (Minecraft.cpp), not just every 20 Hz tick: reads,
+	// parses a few packets and flushes the whole send queue, so latency is one frame.
+	static void dsiFramePump();
+#endif
+	NetworkManager(const std::string &host, int_t port, const std::string &s, NetHandler *nethandler);
+	~NetworkManager();
+
+	void addToSendQueue(Packet *packet);
+	void processReadPackets();
+	void wakeThreads();
+	void networkShutdown(const std::string &s, const std::vector<std::string> &aobj);
+	void serverShutdown() { closeConnection(); }
+	void closeConnection();
+	void flushQueue() { closeConnection(); }
+
+	std::size_t getReadQueuePacketCount();
+	std::size_t getReadQueueByteLength();
+	std::size_t getSocketReceivedByteCount() const;
+	std::size_t getSocketSentByteCount() const;
+	bool isReadThreadActive() const;
+	bool isWriteThreadActive() const;
+
+	static bool isRunning(NetworkManager *networkmanager);
+	static bool isServerTerminating(NetworkManager *networkmanager);
+	static bool readNetworkPacket(NetworkManager *networkmanager);
+	static bool sendNetworkPacket(NetworkManager *networkmanager);
+	static bool isTerminating(NetworkManager *networkmanager);
+	static void handleNetworkException(NetworkManager *networkmanager, std::exception &exception);
+	static std::thread *getReadThread(NetworkManager *networkmanager);
+	static std::thread *getWriteThread(NetworkManager *networkmanager);
+
+	static std::mutex threadSyncObject;
+	static std::ostream *getSocketOutputStream(NetworkManager *networkmanager);
+
+	static int_t field_28145_d[256];
+	static int_t field_28144_e[256];
+	static std::atomic<int_t> numReadThreads;
+	static std::atomic<int_t> numWriteThreads;
+
+	int_t chunkDataSendCounter;
+
+private:
+	bool readPacket();
+	bool sendPacket();
+	void onNetworkError(std::exception &exception);
+	void readThreadRun();
+	void writeThreadRun();
+	void sleepThread();
+#ifdef WII_PLATFORM
+	static void *wiiReadThreadEntry(void *argument);
+	static void *wiiWriteThreadEntry(void *argument);
+#endif
+#ifdef DSI_PLATFORM
+	// Drives the socket once per tick instead of on a background thread --
+	// see this header's own DSI_PLATFORM comment below on why none exists.
+	// Called from processReadPackets(), which every caller (WorldClient::
+	// tick(), GuiConnecting, NetClientHandler) already invokes every tick
+	// regardless of platform, so no new call site is needed anywhere else.
+	void dsiPumpNetwork(int maxSmallPackets = 48);
+	static NetworkManager *dsiActive;
+#endif
+
+	std::mutex sendQueueLock;
+	std::mutex readQueueLock;
+	std::mutex shutdownLock;
+	std::mutex threadSleepLock;
+	std::condition_variable threadSleepCondition;
+	std::unique_ptr<JavaNetwork::Socket> networkSocket;
+	std::unique_ptr<std::istream> socketInputStream;
+	std::unique_ptr<std::ostream> socketOutputStream;
+	std::string remoteSocketAddress;
+	std::atomic_bool running;
+	std::atomic_bool serverTerminating;
+	std::atomic_bool terminating;
+	std::string terminationReason;
+	std::vector<std::string> field_20101_t;
+	std::deque<std::unique_ptr<Packet>> readPackets;
+	std::deque<std::unique_ptr<Packet>> dataPackets;
+	std::deque<std::unique_ptr<Packet>> chunkDataPackets;
+	NetHandler *netHandler;
+	bool serverHandler;
+	std::thread readThread;
+	std::thread writeThread;
+#ifndef WII_PLATFORM
+	std::thread closeThread;
+#endif
+#ifdef WII_PLATFORM
+	PlatformThread wiiReadThread;
+	PlatformThread wiiWriteThread;
+#endif
+	int_t timeSinceLastRead;
+#ifdef DSI_PLATFORM
+	bool dsiAnyPacketRead = false;
+	bool dsiLoggedFirstBytes = false;
+	int dsiPacketsLogged = 0;
+	int dsiPacketsSentLogged = 0;
+#endif
+	int_t sendQueueByteLength;
+	std::size_t readQueueByteLength;
+	int_t field_20100_w;
+
+#ifdef DSI_PLATFORM
+	// See this file's own DSI_PLATFORM comment (dsiPumpNetwork()) for why
+	// these exist instead of just using networkSocket/JavaNetwork::Socket
+	// like every other platform: JavaNetwork.cpp's own DSI_PLATFORM stub
+	// returns nullptr from createSocket() (no std::thread backend to put a
+	// blocking recv()/send() on), so DSi owns its connection directly.
+	DsiNetworkSocket dsiSocket;
+	std::vector<byte_t> dsiRecvBuffer;
+	DsiRecvStreamBuf dsiRecvStreamBuf;
+	// Declared after dsiPendingSend: DsiSendStreamBuf's constructor binds a
+	// reference to it, and member initializer lists run in declaration
+	// order regardless of the order written in the constructor itself.
+	std::vector<byte_t> dsiPendingSend;
+	DsiSendStreamBuf dsiSendStreamBuf;
+#endif
+};
