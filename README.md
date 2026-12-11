@@ -31,7 +31,8 @@ This entire port (both the Nintendo DSi and original Nintendo DS builds) was cre
 
 ## World Generation Modes
 
-**OptiCraft** Terrain: A simplified version of Minecraft Java terrain designed to fit better within the hardware limits of both the Nintendo DS and Nintendo DSi.
+### OptiCraft
+Terrain: A simplified version of Minecraft Java terrain designed to fit better within the hardware limits of both the Nintendo DS and Nintendo DSi.
 
 **Minecraft Java 1.2.5 Terrain**: Standard unmodified Java 1.2.5 terrain; currently experimental and Nintendo DSi only due to higher resource and memory demands, it can still experience issues while loading terrain because it is much heavier.
 
