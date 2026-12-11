@@ -267,6 +267,14 @@ public:
 	{
 		return (id > 0 && resolvedEpoch == RenderEngine::textureEpoch()) ? id : 0;
 	}
+#ifdef DSI_LAB_HOOKS
+	// ARM-emulated lab only: an id as if get() had resolved it this epoch.
+	void labSet(int_t value)
+	{
+		id = value;
+		resolvedEpoch = RenderEngine::textureEpoch();
+	}
+#endif
 
 private:
 	int_t id = -1;

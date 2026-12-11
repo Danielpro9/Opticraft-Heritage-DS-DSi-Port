@@ -149,14 +149,21 @@ bool MapGenStructure::sourceNeedsGeneration(int_t sourceChunkX, int_t sourceChun
 	// (a library division on the ARM9). A shared sweep asks this for all three
 	// generators of 17x17 source columns per generated chunk.
 	// An empty map answers without hashing (a 64-bit modulo, a library call).
-	return !isNegativeSourceCached(key) && (coordMap.empty() || coordMap.find(key) == coordMap.end());
+	const bool needs = !isNegativeSourceCached(key) && (coordMap.empty() || coordMap.find(key) == coordMap.end());
+	// generateChunk() follows at once for this key (MapGenBase's shared
+	// sweep): it need not ask the two caches again.
+	confirmedSourceKey = key;
+	confirmedSourceValid = needs;
+	return needs;
 }
 
 void MapGenStructure::generateChunk(World *world, int_t sourceChunkX, int_t sourceChunkZ,
                                     int_t, int_t, byte_t *)
 {
 	const ulong_t key = ChunkCoordIntPair::chunkXZ2Long(sourceChunkX, sourceChunkZ);
-	if (isNegativeSourceCached(key) || (!coordMap.empty() && coordMap.find(key) != coordMap.end()))
+	const bool confirmed = confirmedSourceValid && confirmedSourceKey == key;
+	confirmedSourceValid = false;
+	if (!confirmed && (isNegativeSourceCached(key) || (!coordMap.empty() && coordMap.find(key) != coordMap.end())))
 		return;
 
 	rand.nextInt();

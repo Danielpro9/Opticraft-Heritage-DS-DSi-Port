@@ -50,6 +50,20 @@
 #include "platform/RenderAPI.h"
 #include "platform/PlatformTuning.h"
 
+#if defined(DSI_PLATFORM)
+// Block-bound tests on the bit patterns (see dsi/math/DsiDoubleCompare.h).
+#include "dsi/math/DsiDoubleCompare.h"
+#define BOUND_GT0(v) dsiDouble::gtZero(v)
+#define BOUND_LT1(v) dsiDouble::ltOne(v)
+#define BOUND_EQ0(v) dsiDouble::eqZero(v)
+#define BOUND_EQ1(v) dsiDouble::eqOne(v)
+#else
+#define BOUND_GT0(v) ((v) > 0.0)
+#define BOUND_LT1(v) ((v) < 1.0)
+#define BOUND_EQ0(v) ((v) == 0.0)
+#define BOUND_EQ1(v) ((v) == 1.0)
+#endif
+
 #if PLATFORM_REUSE_AO_SCRATCH
 #include <cstdint>
 #include <cstring>
@@ -309,24 +323,24 @@ bool RenderBlocks::dsiFaceCoveredByNeighbour(Block *block, int_t i, int_t j, int
 	int nx = 0, ny = 0, nz = 0, axis0, axis1; // axes: 0 x, 1 y, 2 z
 	switch (side)
 	{
-	case 0: if (block->minY > 0.0) return false; ny = 1; axis0 = 0; axis1 = 2; break;
-	case 1: if (block->maxY < 1.0) return false; ny = 0; axis0 = 0; axis1 = 2; break;
-	case 2: if (block->minZ > 0.0) return false; nz = 1; axis0 = 0; axis1 = 1; break;
-	case 3: if (block->maxZ < 1.0) return false; nz = 0; axis0 = 0; axis1 = 1; break;
-	case 4: if (block->minX > 0.0) return false; nx = 1; axis0 = 2; axis1 = 1; break;
-	default: if (block->maxX < 1.0) return false; nx = 0; axis0 = 2; axis1 = 1; break;
+	case 0: if (BOUND_GT0(block->minY)) return false; ny = 1; axis0 = 0; axis1 = 2; break;
+	case 1: if (BOUND_LT1(block->maxY)) return false; ny = 0; axis0 = 0; axis1 = 2; break;
+	case 2: if (BOUND_GT0(block->minZ)) return false; nz = 1; axis0 = 0; axis1 = 1; break;
+	case 3: if (BOUND_LT1(block->maxZ)) return false; nz = 0; axis0 = 0; axis1 = 1; break;
+	case 4: if (BOUND_GT0(block->minX)) return false; nx = 1; axis0 = 2; axis1 = 1; break;
+	default: if (BOUND_LT1(block->maxX)) return false; nx = 0; axis0 = 2; axis1 = 1; break;
 	}
 	const double mins[3] = {block->minX, block->minY, block->minZ};
 	const double maxs[3] = {block->maxX, block->maxY, block->maxZ};
 	lo0 = mins[axis0]; hi0 = maxs[axis0]; lo1 = mins[axis1]; hi1 = maxs[axis1];
-	if (hi0 <= lo0 || hi1 <= lo1)
+	if (dsiDouble::le(hi0, lo0) || dsiDouble::le(hi1, lo1))
 		return false;
 	const int_t id = accessGetBlockId(i, j, k);
 	if (id <= 0 || Block::opaqueCubeLookup[id])
 		return false; // air: seen; an opaque cube: the ordinary cull already said no
 	const int_t meta = accessGetBlockMetadata(i, j, k);
-	const int a0 = lo0 < 0.5 ? 0 : 1, b0 = hi0 > 0.5 ? 1 : 0;
-	const int a1 = lo1 < 0.5 ? 0 : 1, b1 = hi1 > 0.5 ? 1 : 0;
+	const int a0 = dsiDouble::ltHalf(lo0) ? 0 : 1, b0 = dsiDouble::gtHalf(hi0) ? 1 : 0;
+	const int a1 = dsiDouble::ltHalf(lo1) ? 0 : 1, b1 = dsiDouble::gtHalf(hi1) ? 1 : 0;
 	for (int c0 = a0; c0 <= b0; ++c0)
 		for (int c1 = a1; c1 <= b1; ++c1)
 		{
@@ -405,12 +419,12 @@ bool RenderBlocks::shouldRenderFace(Block *block, int_t i, int_t j, int_t k, int
 	// Inlined Block::shouldSideBeRendered default body (bevel checks, then
 	// neighbour-opacity), routed through the already-devirtualised accessor
 	// instead of a second indirect call through blockAccess.
-	if (side == 0 && block->minY > 0.0) return true;
-	if (side == 1 && block->maxY < 1.0) return true;
-	if (side == 2 && block->minZ > 0.0) return true;
-	if (side == 3 && block->maxZ < 1.0) return true;
-	if (side == 4 && block->minX > 0.0) return true;
-	if (side == 5 && block->maxX < 1.0) return true;
+	if (side == 0 && BOUND_GT0(block->minY)) return true;
+	if (side == 1 && BOUND_LT1(block->maxY)) return true;
+	if (side == 2 && BOUND_GT0(block->minZ)) return true;
+	if (side == 3 && BOUND_LT1(block->maxZ)) return true;
+	if (side == 4 && BOUND_GT0(block->minX)) return true;
+	if (side == 5 && BOUND_LT1(block->maxX)) return true;
 #if PLATFORM_CULL_MISSING_CHUNK_BOUNDARY_FACES
 	// ChunkCache intentionally reads a missing source column as air so general
 	// callers never force generation. For an opaque default-culled cube that
@@ -430,8 +444,8 @@ bool RenderBlocks::renderSimpleOpaqueCubePs2(Block *block, int_t i, int_t j, int
 		return false;
 
 	block->setBlockBoundsBasedOnState(blockAccess, i, j, k);
-	const bool unitBounds = block->minX == 0.0 && block->minY == 0.0 && block->minZ == 0.0 &&
-		block->maxX == 1.0 && block->maxY == 1.0 && block->maxZ == 1.0;
+	const bool unitBounds = BOUND_EQ0(block->minX) && BOUND_EQ0(block->minY) && BOUND_EQ0(block->minZ) &&
+		BOUND_EQ1(block->maxX) && BOUND_EQ1(block->maxY) && BOUND_EQ1(block->maxZ);
 	if (!unitBounds)
 		return renderBlockByRenderType(block, i, j, k);
 
@@ -453,8 +467,8 @@ bool RenderBlocks::renderSimpleOpaqueCubeWii(Block *block, int_t i, int_t j, int
 		return false;
 
 	block->setBlockBoundsBasedOnState(blockAccess, i, j, k);
-	const bool unitBounds = block->minX == 0.0 && block->minY == 0.0 && block->minZ == 0.0 &&
-		block->maxX == 1.0 && block->maxY == 1.0 && block->maxZ == 1.0;
+	const bool unitBounds = BOUND_EQ0(block->minX) && BOUND_EQ0(block->minY) && BOUND_EQ0(block->minZ) &&
+		BOUND_EQ1(block->maxX) && BOUND_EQ1(block->maxY) && BOUND_EQ1(block->maxZ);
 	if (!unitBounds)
 		return renderBlockByRenderType(block, i, j, k);
 
@@ -1039,7 +1053,7 @@ bool RenderBlocks::renderBlockBed(Block *block, int_t i, int_t j, int_t k)
 	{
 		float f18 = block->getBlockBrightness(blockAccess, i, j, k - 1);
 		(void)f18;
-		tessellator->setBrightness(block->minZ > 0.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k - 1));
+		tessellator->setBrightness(BOUND_GT0(block->minZ) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k - 1));
 		tessellator->setColorOpaque_F(f8, f11, f14);
 		flipTexture = j1 == 2;
 		renderEastFace(block, i, j, k, block->getBlockTexture(blockAccess, i, j, k, 2));
@@ -1048,7 +1062,7 @@ bool RenderBlocks::renderBlockBed(Block *block, int_t i, int_t j, int_t k)
 	{
 		float f19 = block->getBlockBrightness(blockAccess, i, j, k + 1);
 		(void)f19;
-		tessellator->setBrightness(block->maxZ < 1.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k + 1));
+		tessellator->setBrightness(BOUND_LT1(block->maxZ) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k + 1));
 		tessellator->setColorOpaque_F(f8, f11, f14);
 		flipTexture = j1 == 3;
 		renderWestFace(block, i, j, k, block->getBlockTexture(blockAccess, i, j, k, 3));
@@ -1057,7 +1071,7 @@ bool RenderBlocks::renderBlockBed(Block *block, int_t i, int_t j, int_t k)
 	{
 		float f20 = block->getBlockBrightness(blockAccess, i - 1, j, k);
 		(void)f20;
-		tessellator->setBrightness(block->minX > 0.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i - 1, j, k));
+		tessellator->setBrightness(BOUND_GT0(block->minX) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i - 1, j, k));
 		tessellator->setColorOpaque_F(f9, f12, f15);
 		flipTexture = j1 == 4;
 		renderNorthFace(block, i, j, k, block->getBlockTexture(blockAccess, i, j, k, 4));
@@ -1066,7 +1080,7 @@ bool RenderBlocks::renderBlockBed(Block *block, int_t i, int_t j, int_t k)
 	{
 		float f21 = block->getBlockBrightness(blockAccess, i + 1, j, k);
 		(void)f21;
-		tessellator->setBrightness(block->maxX < 1.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i + 1, j, k));
+		tessellator->setBrightness(BOUND_LT1(block->maxX) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i + 1, j, k));
 		tessellator->setColorOpaque_F(f9, f12, f15);
 		flipTexture = j1 == 5;
 		renderSouthFace(block, i, j, k, block->getBlockTexture(blockAccess, i, j, k, 5));
@@ -3096,8 +3110,8 @@ bool RenderBlocks::renderStandardBlockWithAmbientOcclusion(Block *block, int_t i
 		return Block::canBlockGrass[aoBlockIdAt(x, y, z)];
 	};
 
-	const bool aoFullCubeBounds = block->minX == 0.0 && block->minY == 0.0 && block->minZ == 0.0 &&
-		block->maxX == 1.0 && block->maxY == 1.0 && block->maxZ == 1.0;
+	const bool aoFullCubeBounds = BOUND_EQ0(block->minX) && BOUND_EQ0(block->minY) && BOUND_EQ0(block->minZ) &&
+		BOUND_EQ1(block->maxX) && BOUND_EQ1(block->maxY) && BOUND_EQ1(block->maxZ);
 	auto aoSideVisible = [&](int_t x, int_t y, int_t z, int_t side) -> bool {
 		if (aoFullCubeBounds) return !accessIsBlockOpaqueCube(x, y, z);
 		return shouldRenderFace(block, x, y, z, side);
@@ -3869,21 +3883,21 @@ bool RenderBlocks::renderStandardBlockWithColorMultiplier(Block *block, int_t i,
 	const int_t packedBrightness = block->getMixedBrightnessForBlock(blockAccess, i, j, k);
 	if (renderAllFaces || shouldRenderFace(block, i, j - 1, k, 0))
 	{
-		tessellator->setBrightness(block->minY > 0.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j - 1, k));
+		tessellator->setBrightness(BOUND_GT0(block->minY) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j - 1, k));
 		tessellator->setColorOpaque_F(f10, f13, f16);
 		renderBottomFace(block, i, j, k, block->getBlockTexture(blockAccess, i, j, k, 0));
 		flag = true;
 	}
 	if (renderAllFaces || shouldRenderFace(block, i, j + 1, k, 1))
 	{
-		tessellator->setBrightness(block->maxY < 1.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j + 1, k));
+		tessellator->setBrightness(BOUND_LT1(block->maxY) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j + 1, k));
 		tessellator->setColorOpaque_F(f7, f8, f9);
 		renderTopFace(block, i, j, k, block->getBlockTexture(blockAccess, i, j, k, 1));
 		flag = true;
 	}
 	if (renderAllFaces || shouldRenderFace(block, i, j, k - 1, 2))
 	{
-		tessellator->setBrightness(block->minZ > 0.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k - 1));
+		tessellator->setBrightness(BOUND_GT0(block->minZ) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k - 1));
 		tessellator->setColorOpaque_F(f11, f14, f17);
 		int_t l = block->getBlockTexture(blockAccess, i, j, k, 2);
 		if (overrideBlockTexture < 0 && Config::isBetterGrass())
@@ -3911,7 +3925,7 @@ bool RenderBlocks::renderStandardBlockWithColorMultiplier(Block *block, int_t i,
 	}
 	if (renderAllFaces || shouldRenderFace(block, i, j, k + 1, 3))
 	{
-		tessellator->setBrightness(block->maxZ < 1.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k + 1));
+		tessellator->setBrightness(BOUND_LT1(block->maxZ) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k + 1));
 		tessellator->setColorOpaque_F(f11, f14, f17);
 		int_t i1 = block->getBlockTexture(blockAccess, i, j, k, 3);
 		if (overrideBlockTexture < 0 && Config::isBetterGrass())
@@ -3939,7 +3953,7 @@ bool RenderBlocks::renderStandardBlockWithColorMultiplier(Block *block, int_t i,
 	}
 	if (renderAllFaces || shouldRenderFace(block, i - 1, j, k, 4))
 	{
-		tessellator->setBrightness(block->minX > 0.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i - 1, j, k));
+		tessellator->setBrightness(BOUND_GT0(block->minX) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i - 1, j, k));
 		tessellator->setColorOpaque_F(f12, f15, f18);
 		int_t j1 = block->getBlockTexture(blockAccess, i, j, k, 4);
 		if (overrideBlockTexture < 0 && Config::isBetterGrass())
@@ -3967,7 +3981,7 @@ bool RenderBlocks::renderStandardBlockWithColorMultiplier(Block *block, int_t i,
 	}
 	if (renderAllFaces || shouldRenderFace(block, i + 1, j, k, 5))
 	{
-		tessellator->setBrightness(block->maxX < 1.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i + 1, j, k));
+		tessellator->setBrightness(BOUND_LT1(block->maxX) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i + 1, j, k));
 		tessellator->setColorOpaque_F(f12, f15, f18);
 		int_t k1 = block->getBlockTexture(blockAccess, i, j, k, 5);
 		if (overrideBlockTexture < 0 && Config::isBetterGrass())
@@ -4038,21 +4052,21 @@ bool RenderBlocks::renderCactusWithColorMultiplier(Block *block, int_t i, int_t 
 	const int_t packedBrightness = block->getMixedBrightnessForBlock(blockAccess, i, j, k);
 	if (renderAllFaces || shouldRenderFace(block, i, j - 1, k, 0))
 	{
-		tessellator->setBrightness(block->minY > 0.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j - 1, k));
+		tessellator->setBrightness(BOUND_GT0(block->minY) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j - 1, k));
 		tessellator->setColorOpaque_F(f7, f11, f15);
 		renderBottomFace(block, i, j, k, block->getBlockTexture(blockAccess, i, j, k, 0));
 		flag = true;
 	}
 	if (renderAllFaces || shouldRenderFace(block, i, j + 1, k, 1))
 	{
-		tessellator->setBrightness(block->maxY < 1.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j + 1, k));
+		tessellator->setBrightness(BOUND_LT1(block->maxY) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j + 1, k));
 		tessellator->setColorOpaque_F(f8, f12, f16);
 		renderTopFace(block, i, j, k, block->getBlockTexture(blockAccess, i, j, k, 1));
 		flag = true;
 	}
 	if (renderAllFaces || shouldRenderFace(block, i, j, k - 1, 2))
 	{
-		tessellator->setBrightness(block->minZ > 0.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k - 1));
+		tessellator->setBrightness(BOUND_GT0(block->minZ) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k - 1));
 		tessellator->setColorOpaque_F(f9, f13, f17);
 		tessellator->setTranslationF(0.0f, 0.0f, f19);
 		renderEastFace(block, i, j, k, block->getBlockTexture(blockAccess, i, j, k, 2));
@@ -4061,7 +4075,7 @@ bool RenderBlocks::renderCactusWithColorMultiplier(Block *block, int_t i, int_t 
 	}
 	if (renderAllFaces || shouldRenderFace(block, i, j, k + 1, 3))
 	{
-		tessellator->setBrightness(block->maxZ < 1.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k + 1));
+		tessellator->setBrightness(BOUND_LT1(block->maxZ) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k + 1));
 		tessellator->setColorOpaque_F(f9, f13, f17);
 		tessellator->setTranslationF(0.0f, 0.0f, -f19);
 		renderWestFace(block, i, j, k, block->getBlockTexture(blockAccess, i, j, k, 3));
@@ -4070,7 +4084,7 @@ bool RenderBlocks::renderCactusWithColorMultiplier(Block *block, int_t i, int_t 
 	}
 	if (renderAllFaces || shouldRenderFace(block, i - 1, j, k, 4))
 	{
-		tessellator->setBrightness(block->minX > 0.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i - 1, j, k));
+		tessellator->setBrightness(BOUND_GT0(block->minX) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i - 1, j, k));
 		tessellator->setColorOpaque_F(f10, f14, f18);
 		tessellator->setTranslationF(f19, 0.0f, 0.0f);
 		renderNorthFace(block, i, j, k, block->getBlockTexture(blockAccess, i, j, k, 4));
@@ -4079,7 +4093,7 @@ bool RenderBlocks::renderCactusWithColorMultiplier(Block *block, int_t i, int_t 
 	}
 	if (renderAllFaces || shouldRenderFace(block, i + 1, j, k, 5))
 	{
-		tessellator->setBrightness(block->maxX < 1.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i + 1, j, k));
+		tessellator->setBrightness(BOUND_LT1(block->maxX) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i + 1, j, k));
 		tessellator->setColorOpaque_F(f10, f14, f18);
 		tessellator->setTranslationF(-f19, 0.0f, 0.0f);
 		renderSouthFace(block, i, j, k, block->getBlockTexture(blockAccess, i, j, k, 5));
@@ -4267,21 +4281,21 @@ bool RenderBlocks::renderBlockDoor(Block *block, int_t i, int_t j, int_t k)
 	const bool skipWest = hiddenFace(block->maxZ >= 1.0, i, j, k + 1);
 	const bool skipNorth = hiddenFace(block->minX <= 0.0, i - 1, j, k);
 	const bool skipSouth = hiddenFace(block->maxX >= 1.0, i + 1, j, k);
-	tessellator->setBrightness(block->minY > 0.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j - 1, k));
+	tessellator->setBrightness(BOUND_GT0(block->minY) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j - 1, k));
 	tessellator->setColorOpaque_F(f, f, f);
 	if (!skipBottom)
 		renderBottomFace(block, i, j, k, block->getBlockTexture(blockAccess, i, j, k, 0));
 	flag = true;
 	f5 = block->getBlockBrightness(blockAccess, i, j + 1, k);
 	(void)f5;
-	tessellator->setBrightness(block->maxY < 1.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j + 1, k));
+	tessellator->setBrightness(BOUND_LT1(block->maxY) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j + 1, k));
 	tessellator->setColorOpaque_F(f1, f1, f1);
 	if (!skipTop)
 		renderTopFace(block, i, j, k, block->getBlockTexture(blockAccess, i, j, k, 1));
 	flag = true;
 	f5 = block->getBlockBrightness(blockAccess, i, j, k - 1);
 	(void)f5;
-	tessellator->setBrightness(block->minZ > 0.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k - 1));
+	tessellator->setBrightness(BOUND_GT0(block->minZ) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k - 1));
 	tessellator->setColorOpaque_F(f2, f2, f2);
 	int_t l = block->getBlockTexture(blockAccess, i, j, k, 2);
 	if (l < 0)
@@ -4295,7 +4309,7 @@ bool RenderBlocks::renderBlockDoor(Block *block, int_t i, int_t j, int_t k)
 	flipTexture = false;
 	f5 = block->getBlockBrightness(blockAccess, i, j, k + 1);
 	(void)f5;
-	tessellator->setBrightness(block->maxZ < 1.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k + 1));
+	tessellator->setBrightness(BOUND_LT1(block->maxZ) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i, j, k + 1));
 	tessellator->setColorOpaque_F(f2, f2, f2);
 	l = block->getBlockTexture(blockAccess, i, j, k, 3);
 	if (l < 0)
@@ -4309,7 +4323,7 @@ bool RenderBlocks::renderBlockDoor(Block *block, int_t i, int_t j, int_t k)
 	flipTexture = false;
 	f5 = block->getBlockBrightness(blockAccess, i - 1, j, k);
 	(void)f5;
-	tessellator->setBrightness(block->minX > 0.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i - 1, j, k));
+	tessellator->setBrightness(BOUND_GT0(block->minX) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i - 1, j, k));
 	tessellator->setColorOpaque_F(f3, f3, f3);
 	l = block->getBlockTexture(blockAccess, i, j, k, 4);
 	if (l < 0)
@@ -4323,7 +4337,7 @@ bool RenderBlocks::renderBlockDoor(Block *block, int_t i, int_t j, int_t k)
 	flipTexture = false;
 	f5 = block->getBlockBrightness(blockAccess, i + 1, j, k);
 	(void)f5;
-	tessellator->setBrightness(block->maxX < 1.0 ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i + 1, j, k));
+	tessellator->setBrightness(BOUND_LT1(block->maxX) ? packedBrightness : block->getMixedBrightnessForBlock(blockAccess, i + 1, j, k));
 	tessellator->setColorOpaque_F(f3, f3, f3);
 	l = block->getBlockTexture(blockAccess, i, j, k, 5);
 	if (l < 0)
@@ -4487,7 +4501,7 @@ namespace
 struct DsiHeldFace
 {
 	Tessellator *tess;
-	std::int32_t x, y, z, w, h;     // as addAxisAlignedFaceSixteenthsDsi() takes them
+	std::int32_t x, y, z, w, h;     // corners with the translation at queue time included
 	std::int32_t u0, u1, v0, v1;    // the first piece's atlas t16 (written as is when unmerged)
 	std::int32_t color, bright;
 	std::uint32_t key;              // side | tile << 3 | plane << 11: equal for faces that may merge
@@ -4527,9 +4541,16 @@ void dsiEmitHeld(const DsiHeldFace &f)
 {
 	const std::int32_t cc[4] = {f.color, f.color, f.color, f.color};
 	const std::int32_t cb[4] = {f.bright, f.bright, f.bright, f.bright};
+	// The face was queued with the translation of its own block (a cactus
+	// side's 1/16 inset); the flush can come during another block's (an
+	// overflow while a cactus side is set up): take today's back out.
+	std::int32_t off[3];
+	if (!f.tess->dsiSixteenthsOffsetNow(off))
+		return;
+	const std::int32_t fx = f.x - off[0], fy = f.y - off[1], fz = f.z - off[2];
 	if (f.pieces == 1)
 	{
-		f.tess->addAxisAlignedFaceSixteenthsDsi(f.side, f.x, f.y, f.z, f.w, f.h, f.u0, f.u1, f.v0, f.v1, 0, cc, cb);
+		f.tess->addAxisAlignedFaceSixteenthsDsi(f.side, fx, fy, fz, f.w, f.h, f.u0, f.u1, f.v0, f.v1, 0, cc, cb);
 		return;
 	}
 	std::uint32_t tag = 0;
@@ -4553,7 +4574,7 @@ void dsiEmitHeld(const DsiHeldFace &f)
 	}
 	const std::int32_t V0 = f.v0 / 16 - tileV;
 	const std::int32_t V1 = f.side <= 1 ? V0 + f.h : (f.v1 + 1) / 16 - tileV;
-	f.tess->addAxisAlignedFaceSixteenthsDsi(f.side, f.x, f.y, f.z, f.w, f.h,
+	f.tess->addAxisAlignedFaceSixteenthsDsi(f.side, fx, fy, fz, f.w, f.h,
 		U0 * texels, U1 * texels, V0 * texels, V1 * texels, tag, cc, cb);
 }
 
@@ -4720,9 +4741,12 @@ static bool dsiBlockFaceSixteenths(Tessellator *tessellator, Block *block, int_t
 		struct BoundsCache { std::uint32_t bits[12]; int_t v[6]; bool ok; bool valid; };
 		static BoundsCache s_bounds = {};
 		const DsiAliasWord *bits = reinterpret_cast<const DsiAliasWord *>(&block->minX);
-		std::uint32_t diff = s_bounds.valid ? 0u : 1u;
-		for (int w = 0; w < 12; ++w)
-			diff |= bits[w] ^ s_bounds.bits[w];
+		// Written out: the loop's counter and branch were half of each word.
+		const std::uint32_t *c = s_bounds.bits;
+		const std::uint32_t diff = (s_bounds.valid ? 0u : 1u) |
+			(bits[0] ^ c[0]) | (bits[1] ^ c[1]) | (bits[2] ^ c[2]) | (bits[3] ^ c[3]) |
+			(bits[4] ^ c[4]) | (bits[5] ^ c[5]) | (bits[6] ^ c[6]) | (bits[7] ^ c[7]) |
+			(bits[8] ^ c[8]) | (bits[9] ^ c[9]) | (bits[10] ^ c[10]) | (bits[11] ^ c[11]);
 		if (diff != 0u)
 		{
 			for (int w = 0; w < 12; ++w)
@@ -4765,11 +4789,13 @@ static bool dsiBlockFaceSixteenths(Tessellator *tessellator, Block *block, int_t
 	case 4: px = ox + x0; py = oy + y0; pz = oz + z0; w = z1 - z0; h = y1 - y0; break;
 	default: px = ox + x1 - 16; py = oy + y0; pz = oz + z0; w = z1 - z0; h = y1 - y0; break;
 	}
-	if (g_dsiFaceMergeOn && tessellator->dsiSixteenthsReady())
+	std::int32_t off[3];
+	if (g_dsiFaceMergeOn && tessellator->dsiSixteenthsReady() && tessellator->dsiSixteenthsOffsetNow(off))
 	{
 		const int_t lo = side <= 3 ? x0 : z0;
 		const int_t hi = side <= 3 ? x1 : z1;
-		dsiQueueFace(tessellator, side, px, py, pz, w, h, u0, u1, v0, v1, k + (j >> 4), lo + hi);
+		// Held where it really goes: with this block's translation in.
+		dsiQueueFace(tessellator, side, px + off[0], py + off[1], pz + off[2], w, h, u0, u1, v0, v1, k + (j >> 4), lo + hi);
 		return true;
 	}
 	return tessellator->addAxisAlignedFaceSixteenthsDsi(side, px, py, pz, w, h, u0, u1, v0, v1);
@@ -4827,8 +4853,8 @@ void RenderBlocks::renderBottomFace(Block *block, tess_coord_t d, tess_coord_t d
 	// them here as u0/u1/v0/v1 is exactly what the unrotated case already does.
 	if (!enableAO && overrideBlockTexture < 0 && !Config::isConnectedTextures() && !Config::isNaturalTextures() &&
 		!flipTexture && bottomFaceRotation == 0 &&
-		block->minX == 0.0 && block->maxX == 1.0 && block->minY == 0.0 && block->maxY == 1.0 &&
-		block->minZ == 0.0 && block->maxZ == 1.0 &&
+		BOUND_EQ0(block->minX) && BOUND_EQ1(block->maxX) && BOUND_EQ0(block->minY) && BOUND_EQ1(block->maxY) &&
+		BOUND_EQ0(block->minZ) && BOUND_EQ1(block->maxZ) &&
 		tessellator->addAxisAlignedUnitFaceWithUVFast(0, d, d1, d2, d3, d4, d5, d6))
 	{
 		restoreNaturalTextureTransform();
@@ -4954,8 +4980,8 @@ void RenderBlocks::renderTopFace(Block *block, tess_coord_t d, tess_coord_t d1, 
 	// sequence the same way).
 	if (!enableAO && overrideBlockTexture < 0 && !Config::isConnectedTextures() && !Config::isNaturalTextures() &&
 		!flipTexture && topFaceRotation == 0 &&
-		block->minX == 0.0 && block->maxX == 1.0 && block->minY == 0.0 && block->maxY == 1.0 &&
-		block->minZ == 0.0 && block->maxZ == 1.0 &&
+		BOUND_EQ0(block->minX) && BOUND_EQ1(block->maxX) && BOUND_EQ0(block->minY) && BOUND_EQ1(block->maxY) &&
+		BOUND_EQ0(block->minZ) && BOUND_EQ1(block->maxZ) &&
 		tessellator->addAxisAlignedUnitFaceWithUVFast(1, d, d1, d2, d3, d4, d5, d6))
 	{
 		restoreNaturalTextureTransform();
@@ -5083,8 +5109,8 @@ void RenderBlocks::renderEastFace(Block *block, tess_coord_t d, tess_coord_t d1,
 	// same way.
 	if (!enableAO && overrideBlockTexture < 0 && !Config::isConnectedTextures() && !Config::isNaturalTextures() &&
 		!flipTexture && eastFaceRotation == 0 &&
-		block->minX == 0.0 && block->maxX == 1.0 && block->minY == 0.0 && block->maxY == 1.0 &&
-		block->minZ == 0.0 && block->maxZ == 1.0 &&
+		BOUND_EQ0(block->minX) && BOUND_EQ1(block->maxX) && BOUND_EQ0(block->minY) && BOUND_EQ1(block->maxY) &&
+		BOUND_EQ0(block->minZ) && BOUND_EQ1(block->maxZ) &&
 		tessellator->addAxisAlignedUnitFaceWithUVFast(2, d, d1, d2, d3, d4, d5, d6))
 	{
 		restoreNaturalTextureTransform();
@@ -5212,8 +5238,8 @@ void RenderBlocks::renderWestFace(Block *block, tess_coord_t d, tess_coord_t d1,
 	// same way.
 	if (!enableAO && overrideBlockTexture < 0 && !Config::isConnectedTextures() && !Config::isNaturalTextures() &&
 		!flipTexture && westFaceRotation == 0 &&
-		block->minX == 0.0 && block->maxX == 1.0 && block->minY == 0.0 && block->maxY == 1.0 &&
-		block->minZ == 0.0 && block->maxZ == 1.0 &&
+		BOUND_EQ0(block->minX) && BOUND_EQ1(block->maxX) && BOUND_EQ0(block->minY) && BOUND_EQ1(block->maxY) &&
+		BOUND_EQ0(block->minZ) && BOUND_EQ1(block->maxZ) &&
 		tessellator->addAxisAlignedUnitFaceWithUVFast(3, d, d1, d2, d3, d4, d5, d6))
 	{
 		restoreNaturalTextureTransform();
@@ -5341,8 +5367,8 @@ void RenderBlocks::renderNorthFace(Block *block, tess_coord_t d, tess_coord_t d1
 	// same way.
 	if (!enableAO && overrideBlockTexture < 0 && !Config::isConnectedTextures() && !Config::isNaturalTextures() &&
 		!flipTexture && northFaceRotation == 0 &&
-		block->minX == 0.0 && block->maxX == 1.0 && block->minY == 0.0 && block->maxY == 1.0 &&
-		block->minZ == 0.0 && block->maxZ == 1.0 &&
+		BOUND_EQ0(block->minX) && BOUND_EQ1(block->maxX) && BOUND_EQ0(block->minY) && BOUND_EQ1(block->maxY) &&
+		BOUND_EQ0(block->minZ) && BOUND_EQ1(block->maxZ) &&
 		tessellator->addAxisAlignedUnitFaceWithUVFast(4, d, d1, d2, d3, d4, d5, d6))
 	{
 		restoreNaturalTextureTransform();
@@ -5470,8 +5496,8 @@ void RenderBlocks::renderSouthFace(Block *block, tess_coord_t d, tess_coord_t d1
 	// same way.
 	if (!enableAO && overrideBlockTexture < 0 && !Config::isConnectedTextures() && !Config::isNaturalTextures() &&
 		!flipTexture && southFaceRotation == 0 &&
-		block->minX == 0.0 && block->maxX == 1.0 && block->minY == 0.0 && block->maxY == 1.0 &&
-		block->minZ == 0.0 && block->maxZ == 1.0 &&
+		BOUND_EQ0(block->minX) && BOUND_EQ1(block->maxX) && BOUND_EQ0(block->minY) && BOUND_EQ1(block->maxY) &&
+		BOUND_EQ0(block->minZ) && BOUND_EQ1(block->maxZ) &&
 		tessellator->addAxisAlignedUnitFaceWithUVFast(5, d, d1, d2, d3, d4, d5, d6))
 	{
 		restoreNaturalTextureTransform();

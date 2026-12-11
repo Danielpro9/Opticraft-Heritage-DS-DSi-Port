@@ -229,7 +229,7 @@ int_t Random::nextInt(int_t bound)
 		throw std::invalid_argument("bound must be positive");
 
 	const int_t m = bound - 1;
-	int_t r = next(31);
+	int_t r = nextInline(31);
 	if ((bound & m) == 0)
 	{
 		// next(31) is non-negative, so this multiplication/shift is defined and
@@ -346,7 +346,7 @@ int_t Random::nextInt5()
 {
 	// Exact specialization of nextInt(5). Keeping the divisor constant lets the
 	// compiler replace the hot modulo/division with its constant-divisor form.
-	int_t r = next(31);
+	int_t r = nextInline(31);
 	for (;;)
 	{
 		const int_t u = r;
@@ -355,7 +355,7 @@ int_t Random::nextInt5()
 			- static_cast<std::uint32_t>(r) + 4u;
 		if ((wrapped & 0x80000000u) == 0u)
 			return r;
-		r = next(31);
+		r = nextInline(31);
 	}
 }
 
@@ -369,26 +369,36 @@ void Random::skipNextInt5(int_t count)
 	// chunk. Same states, same rejections.
 	const ulong_t start = static_cast<ulong_t>(seed);
 	std::uint32_t sl = static_cast<std::uint32_t>(start);
-	std::uint32_t sh = static_cast<std::uint32_t>(start >> 32) & 0xffffu;
+	// The high word is kept unmasked between steps: bits 16..31 of it only
+	// ever reach bits 48 and up of the next products (sh * ml), never the
+	// low 16 bits the state is made of; masked once at the end.
+	std::uint32_t sh = static_cast<std::uint32_t>(start >> 32);
 	const std::uint32_t ml = static_cast<std::uint32_t>(RANDOM_MUL);
 	const std::uint32_t mh = static_cast<std::uint32_t>(RANDOM_MUL >> 32);
-	while (count-- > 0)
+	// One LCG step; true when its draw (state >> 17, 31 bits) is one nextInt(5)
+	// rejects: draw >= 2^31 - 3, i.e. state bits 32..47 all ones and the low
+	// word >= 0xFFFA0000 -- about once in 7 * 10^8 draws.
+	auto step = [&sl, &sh, ml, mh]() __attribute__((always_inline)) -> bool
 	{
-		for (;;)
-		{
-			const std::uint64_t low = static_cast<std::uint64_t>(sl) * ml;
-			std::uint32_t hi = static_cast<std::uint32_t>(low >> 32) + sh * ml + sl * mh;
-			const std::uint32_t lo = static_cast<std::uint32_t>(low) + static_cast<std::uint32_t>(RANDOM_ADD);
-			if (lo < static_cast<std::uint32_t>(low))
-				++hi;
-			sl = lo;
-			sh = hi & 0xffffu;
-			// s >> 17, the 31-bit draw.
-			if (((sh << 15) | (sl >> 17)) < 0x7FFFFFFDu)
-				break;
-		}
+		const std::uint64_t low = static_cast<std::uint64_t>(sl) * ml;
+		std::uint32_t hi = static_cast<std::uint32_t>(low >> 32) + sh * ml + sl * mh;
+		const std::uint32_t lo = static_cast<std::uint32_t>(low) + static_cast<std::uint32_t>(RANDOM_ADD);
+		if (lo < static_cast<std::uint32_t>(low))
+			++hi;
+		sl = lo;
+		sh = hi;
+		return (hi & 0xffffu) == 0xffffu && lo >= 0xFFFA0000u;
+	};
+	while (count >= 2)
+	{
+		// A rejected draw is drawn again, as nextInt(5) does.
+		while (step()) {}
+		while (step()) {}
+		count -= 2;
 	}
-	seed = static_cast<long_t>((static_cast<ulong_t>(sh) << 32) | sl);
+	if (count > 0)
+		while (step()) {}
+	seed = static_cast<long_t>((static_cast<ulong_t>(sh & 0xffffu) << 32) | sl);
 }
 
 int_t Random::nextIntDifference(int_t bound)
@@ -400,6 +410,15 @@ int_t Random::nextIntDifference(int_t bound)
 
 int_t Random::nextIntOffset(int_t base, int_t bound)
 {
+	if (bound > 0 && (bound & (bound - 1)) == 0)
+	{
+		// nextInt(bound) for a power of two, twice, without the calls: the
+		// same (bound * next(31)) >> 31 as nextInt().
+		const std::uint64_t b = static_cast<std::uint32_t>(bound);
+		const int_t first = static_cast<int_t>((b * static_cast<std::uint32_t>(nextInline(31))) >> 31);
+		const int_t second = static_cast<int_t>((b * static_cast<std::uint32_t>(nextInline(31))) >> 31);
+		return JavaArithmetic::intSub(JavaArithmetic::intAdd(base, first), second);
+	}
 	const int_t first = nextInt(bound);
 	const int_t second = nextInt(bound);
 	return JavaArithmetic::intSub(JavaArithmetic::intAdd(base, first), second);

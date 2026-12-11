@@ -273,18 +273,24 @@ void RenderGlobal::updateDsiDepthOcclusion(int_t total)
     struct DepthMemo
     {
         bool valid = false;
-        float mv[16], pj[16];
-        double ex, ey, ez;
+        DsiDepthOcclusion::FrameKey key;
         unsigned graphEpoch, layoutEpoch;
         int count;
         std::uint32_t order[DsiSectionOcclusion::kMaxSections];
         std::uint32_t hidden[(DsiSectionOcclusion::kMaxSections + 31) / 32];
     };
     static DepthMemo memo;
-    if (memo.valid && memo.count == count && memo.ex == eyeX && memo.ey == eyeY && memo.ez == eyeZ &&
+    // Compared on the fixed-point transform the pass would set up, not on
+    // the float matrices: everything it reads from them (DsiDepthOcclusion's
+    // FrameKey), so an equal key is the same answer bit for bit. The floats
+    // themselves differ on almost every frame while standing still (view
+    // bobbing settling: changes of 1e-9 and less), which kept this memo at
+    // 0 hits in the log of a cave with a torch (6-7 ms a frame).
+    DsiDepthOcclusion::FrameKey key;
+    const bool keyOk = DsiDepthOcclusion::computeFrameKey(clip->modelviewMatrix, clip->projectionMatrix,
+        eyeX, eyeY, eyeZ, key);
+    if (keyOk && memo.valid && memo.count == count && memo.key == key &&
         memo.graphEpoch == g_dsiSectionGraphEpoch && memo.layoutEpoch == g_dsiSectionLayoutEpoch &&
-        std::memcmp(memo.mv, clip->modelviewMatrix, sizeof(memo.mv)) == 0 &&
-        std::memcmp(memo.pj, clip->projectionMatrix, sizeof(memo.pj)) == 0 &&
         std::memcmp(memo.order, order, sizeof(std::uint32_t) * static_cast<std::size_t>(count)) == 0)
     {
         for (int_t i = 0; i < total && i < DsiSectionOcclusion::kMaxSections; ++i)
@@ -335,9 +341,7 @@ void RenderGlobal::updateDsiDepthOcclusion(int_t total)
                 z0 + 2 * static_cast<int>((box >> 15 & 7u) + 1u));
         }
     }
-    std::memcpy(memo.mv, clip->modelviewMatrix, sizeof(memo.mv));
-    std::memcpy(memo.pj, clip->projectionMatrix, sizeof(memo.pj));
-    memo.ex = eyeX; memo.ey = eyeY; memo.ez = eyeZ;
+    memo.key = DsiDepthOcclusion::frameKey();
     memo.graphEpoch = g_dsiSectionGraphEpoch;
     memo.layoutEpoch = g_dsiSectionLayoutEpoch;
     memo.count = count;

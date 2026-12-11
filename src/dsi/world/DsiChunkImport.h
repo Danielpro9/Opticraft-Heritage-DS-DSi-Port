@@ -28,9 +28,12 @@ namespace DsiChunkImport
 // nibble array (two per byte, low nibble = even x), both zeroed; allocated by
 // `allocate` the first time a z row holds a block (it returns false if the
 // section stays empty). Returns blocks + (ticks << 16).
+// metaColumns: nullptr, or the columns (bit x << 4 | z) whose metadata may be
+// non-zero; the others are not read (32 KB of mostly zero bytes otherwise).
 template <class Allocate>
 std::uint32_t importSection(const std::uint8_t *source, const std::uint8_t *metadata, int sectionBaseY,
-                            const std::uint32_t counts[256], Allocate allocate)
+                            const std::uint32_t counts[256], Allocate allocate,
+                            const std::uint32_t *metaColumns = nullptr)
 {
 	std::uint8_t *sectionBlocks = nullptr;
 	std::uint8_t *sectionMeta = nullptr;
@@ -53,22 +56,20 @@ std::uint32_t importSection(const std::uint8_t *source, const std::uint8_t *meta
 		if (sectionBlocks == nullptr && !allocate(sectionBlocks, sectionMeta))
 			return 0;
 
-		for (int x = 0; x < 16; ++x)
+		// The block and tick counts of a word (four cells), the last one kept:
+		// counted in the transpose below, four words of a block at a time.
+		auto countOf = [&](std::uint32_t w) -> std::uint32_t
 		{
-			for (int k = 0; k < 4; ++k)
+			if (w == 0u)
+				return 0u;
+			if (w != lastWord)
 			{
-				const std::uint32_t w = col[x][k];
-				if (w == 0u)
-					continue;
-				if (w != lastWord)
-				{
-					lastWord = w;
-					lastCount = counts[w & 0xffu] + counts[(w >> 8) & 0xffu] +
-					            counts[(w >> 16) & 0xffu] + counts[w >> 24];
-				}
-				acc += lastCount;
+				lastWord = w;
+				lastCount = counts[w & 0xffu] + counts[(w >> 8) & 0xffu] +
+				            counts[(w >> 16) & 0xffu] + counts[w >> 24];
 			}
-		}
+			return lastCount;
+		};
 
 		for (int xb = 0; xb < 4; ++xb)
 		{
@@ -82,6 +83,19 @@ std::uint32_t importSection(const std::uint8_t *source, const std::uint8_t *meta
 				const std::uint32_t d = col[4 * xb + 3][rb];
 				if ((a | b | c | d) == 0u)
 					continue;
+				if (a == b && a == c && a == d && a == (a & 0xffu) * 0x01010101u)
+				{
+					acc += countOf(a) * 4u;
+					// One id in all 16 cells (a run of stone, dirt or water):
+					// every row of the transpose is that same word.
+					std::uint8_t *row = sectionBlocks + (((4 * rb) << 8) | (z << 4) | (4 * xb));
+					std::memcpy(__builtin_assume_aligned(row, 4), &a, 4);
+					std::memcpy(__builtin_assume_aligned(row + 256, 4), &a, 4);
+					std::memcpy(__builtin_assume_aligned(row + 512, 4), &a, 4);
+					std::memcpy(__builtin_assume_aligned(row + 768, 4), &a, 4);
+					continue;
+				}
+				acc += countOf(a) + countOf(b) + countOf(c) + countOf(d);
 				const std::uint32_t t0 = (a & 0x00ff00ffu) | ((b & 0x00ff00ffu) << 8);
 				const std::uint32_t t1 = ((a >> 8) & 0x00ff00ffu) | (b & 0xff00ff00u);
 				const std::uint32_t t2 = (c & 0x00ff00ffu) | ((d & 0x00ff00ffu) << 8);
@@ -102,6 +116,8 @@ std::uint32_t importSection(const std::uint8_t *source, const std::uint8_t *meta
 		{
 			for (int x = 0; x < 16; ++x)
 			{
+				if (metaColumns != nullptr && ((metaColumns[x >> 1] >> (((x & 1) << 4) | z)) & 1u) == 0u)
+					continue;
 				std::uint32_t m[4];
 				std::memcpy(m, __builtin_assume_aligned(
 					metadata + (static_cast<std::size_t>(x << 11 | z << 7) + static_cast<std::size_t>(sectionBaseY)), 4), 16);
@@ -132,7 +148,17 @@ std::uint32_t importSection(const std::uint8_t *source, const std::uint8_t *meta
 // which wrote every such block bottom-up.
 inline int topLightBlocker(const std::uint8_t *column, int height, const std::uint8_t flags[256])
 {
-	for (int word = height / 4 - 1; word >= 0; --word)
+	int word = height / 4 - 1;
+	// Air above the terrain, 16 bytes at a time.
+	while (word >= 3)
+	{
+		std::uint32_t q[4];
+		std::memcpy(q, __builtin_assume_aligned(column + (word - 3) * 4, 4), 16);
+		if ((q[0] | q[1] | q[2] | q[3]) != 0u)
+			break;
+		word -= 4;
+	}
+	for (; word >= 0; --word)
 	{
 		std::uint32_t v;
 		std::memcpy(&v, __builtin_assume_aligned(column + word * 4, 4), 4);

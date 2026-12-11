@@ -25,6 +25,7 @@
 //
 // The whole translation unit compiles to nothing when the profile is off.
 
+#include <cstring>
 #include "platform/PlatformTuning.h"
 
 #if PLATFORM_FAST_BIOME_SOURCE
@@ -91,6 +92,100 @@ namespace
 		const float magnitude = scaled < 0.0f ? -scaled : scaled;
 		return 0.5f + 0.5f * (scaled / (1.0f + magnitude));
 	}
+
+#if PLATFORM_DSI
+	// toUnitRange(v) < t, decided on v itself: toUnitRange() is monotonic, so
+	// away from the raw value R where it crosses t the answer is v < R. Values
+	// within a guard band around R (far wider than float rounding) take the
+	// exact soft-float test. Floats are compared as order-preserving integers:
+	// no soft-float compare either. Same answers as testing toUnitRange(v).
+	struct RawThreshold
+	{
+		float unit;          // t
+		std::int32_t lo, hi; // ordered-int bounds of the guard band
+	};
+	inline std::int32_t orderedBits(float v)
+	{
+		std::int32_t bits;
+		std::memcpy(&bits, &v, sizeof(bits));
+		return bits >= 0 ? bits : static_cast<std::int32_t>(0x80000000u - static_cast<std::uint32_t>(bits));
+	}
+	RawThreshold makeRawThreshold(float unit)
+	{
+		// u = 0.5 + 0.5 q, q = s / (1 + |s|), s = v * SQUASH_GAIN.
+		const double q = 2.0 * static_cast<double>(unit) - 1.0;
+		const double sq = q / (1.0 - (q < 0.0 ? -q : q));
+		const double raw = sq / static_cast<double>(SQUASH_GAIN);
+		const double guard = (raw < 0.0 ? -raw : raw) * 1.0e-3 + 1.0e-4;
+		return RawThreshold{unit, orderedBits(static_cast<float>(raw - guard)), orderedBits(static_cast<float>(raw + guard))};
+	}
+	// A sample's three fields, as order-preserving integers plus the floats
+	// for the exact path.
+	struct RawSample
+	{
+		float value;
+		std::int32_t key;
+	};
+	inline bool unitLess(const RawSample &v, const RawThreshold &t)
+	{
+		if (v.key < t.lo)
+			return true;
+		if (v.key > t.hi)
+			return false;
+		return toUnitRange(v.value) < t.unit;
+	}
+	inline bool unitGreater(const RawSample &v, const RawThreshold &t)
+	{
+		if (v.key > t.hi)
+			return true;
+		if (v.key < t.lo)
+			return false;
+		return toUnitRange(v.value) > t.unit;
+	}
+	struct RawThresholds
+	{
+		RawThreshold t018, t030, t038, t040, t042, t045, t055, t062, t075, t080, t082;
+	};
+	const RawThresholds &rawThresholds()
+	{
+		static const RawThresholds table = {
+			makeRawThreshold(0.18f), makeRawThreshold(0.30f), makeRawThreshold(0.38f), makeRawThreshold(0.40f),
+			makeRawThreshold(0.42f), makeRawThreshold(0.45f), makeRawThreshold(0.55f), makeRawThreshold(0.62f),
+			makeRawThreshold(0.75f), makeRawThreshold(0.80f), makeRawThreshold(0.82f)};
+		return table;
+	}
+	// selectBiomeId() and the caller's ocean shortcuts, on raw samples.
+	int_t selectBiomeIdRaw(const RawSample &continent, const RawSample &temperature, const RawSample &humidity)
+	{
+		const RawThresholds &T = rawThresholds();
+		if (unitLess(continent, T.t042))
+		{
+			if (unitLess(continent, T.t038) && unitGreater(temperature, T.t045) && unitLess(temperature, T.t055) &&
+				unitGreater(humidity, T.t045) && unitLess(humidity, T.t055))
+				return BiomeGenBase::mushroomIsland->biomeID;
+			return BiomeGenBase::ocean->biomeID;
+		}
+		if (unitLess(temperature, T.t018))
+			return (unitGreater(humidity, T.t055) ? BiomeGenBase::taiga : BiomeGenBase::icePlains)->biomeID;
+		if (unitLess(temperature, T.t038))
+			return (unitGreater(humidity, T.t055) ? BiomeGenBase::taiga : BiomeGenBase::extremeHills)->biomeID;
+		if (unitLess(temperature, T.t062))
+		{
+			if (unitGreater(humidity, T.t080))
+				return BiomeGenBase::swampland->biomeID;
+			return (unitGreater(humidity, T.t045) ? BiomeGenBase::forest : BiomeGenBase::plains)->biomeID;
+		}
+		if (unitLess(temperature, T.t082))
+		{
+			if (unitGreater(humidity, T.t075))
+				return BiomeGenBase::jungle->biomeID;
+			return (unitGreater(humidity, T.t040) ? BiomeGenBase::forest : BiomeGenBase::plains)->biomeID;
+		}
+		if (unitLess(humidity, T.t030))
+			return BiomeGenBase::desert->biomeID;
+		return (unitGreater(humidity, T.t075) ? BiomeGenBase::jungle : BiomeGenBase::plains)->biomeID;
+	}
+#endif
 
 	// Threshold table. Ordered cold to hot, dry to wet within each band, using the
 	// 1.2.5 biome registry. River, beach and the "hills" variants are absent by
@@ -187,6 +282,20 @@ const std::vector<int_t> &WorldChunkManager::fastBiomeIdArea(int_t x, int_t z,
 	// getBiomeGenForCoordsFloat lays its output out X-major (index = i * sizeZ + k).
 	// Resolve each lattice cell once here, then the expansion below is pure
 	// indexing -- no float work per output block.
+#if PLATFORM_DSI
+	for (int_t s = 0; s < sampleCount; ++s)
+	{
+		const std::size_t sample = static_cast<std::size_t>(s);
+		// The branches below, on raw samples (selectBiomeIdRaw()): the ocean
+		// shortcuts are selectBiomeId()'s own first branch.
+		const float c = static_cast<float>(fastContinentField[sample]);
+		const float t = static_cast<float>(fastTemperatureField[sample]);
+		const float h = static_cast<float>(fastHumidityField[sample]);
+		fastCoarseBiomeIds[sample] = selectBiomeIdRaw(RawSample{c, orderedBits(c)}, RawSample{t, orderedBits(t)},
+			RawSample{h, orderedBits(h)});
+	}
+	if (false)
+#endif
 	for (int_t s = 0; s < sampleCount; ++s)
 	{
 		const std::size_t sample = static_cast<std::size_t>(s);

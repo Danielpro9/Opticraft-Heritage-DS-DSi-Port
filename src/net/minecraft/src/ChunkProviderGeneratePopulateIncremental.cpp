@@ -51,6 +51,12 @@ void ChunkProviderGenerate::beginPopulateTask(int_t i, int_t j)
                            + static_cast<ulong_t>(static_cast<long_t>(j)) * static_cast<ulong_t>(zMultiplier)
                            ^ static_cast<ulong_t>(worldObj->getRandomSeed());
     task.random.setSeed(JavaArithmetic::longFromBits(seedBits));
+#if defined(DSI_BETA_TERRAIN)
+    // Beta 1.7.3 populates by its own climate biome at the same column.
+    if (useBetaTerrain && worldObj->getWorldChunkManager()->betaClimate() != nullptr)
+        task.betaBiome = static_cast<std::uint8_t>(worldObj->getWorldChunkManager()->betaClimate()->biomeAt(
+            JavaArithmetic::intAdd(task.blockX, 16), JavaArithmetic::intAdd(task.blockZ, 16)));
+#endif
     task.totalNs = System::nanoTime() - startNs;
     populateTask = task;
 }
@@ -75,6 +81,10 @@ bool ChunkProviderGenerate::advancePopulateTask()
 {
     if (!populateTask.active)
         return true;
+#if defined(DSI_BETA_TERRAIN)
+    if (useBetaTerrain)
+        return advanceBetaPopulateTask();
+#endif
 
     InstantSandGuard sandGuard;
     // Java 1.2.5 worlds: Java's sine table for ore veins and structures.

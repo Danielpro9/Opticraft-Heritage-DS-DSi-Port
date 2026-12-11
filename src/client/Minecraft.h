@@ -192,6 +192,9 @@ public:
     // (vsync/present, a stand-in for GPU-bound time on platforms with no real
     // GPU utilization counter), cpuUsagePercent is the rest (tick + render
     // submission). Updated once a second, alongside `debug`. Shown on F3.
+    // DS/DSi: the swap also runs the slack-time mesh building, so the CPU
+    // share is everything but the vblank wait itself, and the GPU share is
+    // the 3D engine's polygon/vertex RAM use (its only hard per-frame limit).
     float cpuUsagePercent;
     float gpuUsagePercent;
     bool inGameHasFocus;

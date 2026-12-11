@@ -124,8 +124,8 @@ bool WorldGenMinable::generate(World *world, Random &random, int_t i, int_t j, i
 				struct Draws
 				{
 					Random &random;
-					uint32_t next26() { return static_cast<uint32_t>(random.next(26)); }
-					uint32_t next27() { return static_cast<uint32_t>(random.next(27)); }
+					uint32_t next26() { return static_cast<uint32_t>(random.nextInline(26)); }
+					uint32_t next27() { return static_cast<uint32_t>(random.nextInline(27)); }
 				} draws{random};
 				if (DsiOreVein::carve(draws, reinterpret_cast<uint8_t *>(window.blocks),
 						reinterpret_cast<uint8_t *>(window.metadata), numberOfBlocks,
@@ -150,8 +150,8 @@ bool WorldGenMinable::generate(World *world, Random &random, int_t i, int_t j, i
 		struct Draws
 		{
 			Random &random;
-			uint32_t next26() { return static_cast<uint32_t>(random.next(26)); }
-			uint32_t next27() { return static_cast<uint32_t>(random.next(27)); }
+			uint32_t next26() { return static_cast<uint32_t>(random.nextInline(26)); }
+			uint32_t next27() { return static_cast<uint32_t>(random.nextInline(27)); }
 		} draws{random};
 		// A vein wholly above every block of the footprint (dirt, gravel and
 		// coal veins take y anywhere in 0..127, the surface is near 64-80)

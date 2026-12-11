@@ -4188,7 +4188,13 @@ void World::updateEntityWithOptionalForce(Entity* entity, bool flag)
         chunksExist = checkChunksExist(JavaArithmetic::intSub(i, RANGE), 0, JavaArithmetic::intSub(j, RANGE),
                                        JavaArithmetic::intAdd(i, RANGE), WorldHeight::HEIGHT, JavaArithmetic::intAdd(j, RANGE));
 #endif
-        if (!chunksExist)
+        if (!chunksExist
+#if PLATFORM_DSI
+            // The dragon flies on past the loaded chunks (up to a ring beyond
+            // the visible window, below): it touches no blocks there.
+            && !entity->dsiBossOutsideViewFreeze()
+#endif
+            )
         {
             return;
         }
@@ -4196,15 +4202,18 @@ void World::updateEntityWithOptionalForce(Entity* entity, bool flag)
     
 #if PLATFORM_DSI
     // The Ender Dragon flies far past the few chunks the DS draws, where the
-    // player loses it. Outside the visible chunk window (radius at least 1)
-    // it holds still -- drawn where it stopped (RenderGlobal) -- until the
-    // player comes near again.
+    // player loses it. It keeps flying up to one chunk ring past the visible
+    // window (3x3 visible: it moves within 5x5; 7x7: within 9x9), so it is
+    // seen to have moved when it comes back; past that ring it holds still
+    // until the player comes near again. It is drawn only inside the
+    // visible window (RenderGlobal).
     if (flag && entity->dsiBossOutsideViewFreeze() && !playerEntities.empty())
     {
         const EntityPlayer *viewer = playerEntities[0];
         int_t radius = PLATFORM_VISIBLE_CHUNK_DIAMETER / 2;
         if (radius < 1)
             radius = 1;
+        radius += 1;
         const int_t dcx = JavaArithmetic::intShr(i, 4) - JavaArithmetic::intShr(MathHelper::floor_double(viewer->posX), 4);
         const int_t dcz = JavaArithmetic::intShr(j, 4) - JavaArithmetic::intShr(MathHelper::floor_double(viewer->posZ), 4);
         if (dcx > radius || dcx < -radius || dcz > radius || dcz < -radius)
@@ -4437,7 +4446,14 @@ void World::updateEntityWithOptionalForce(Entity* entity, bool flag)
     }
 #endif
     
-    if (!entity->addedToChunk || entity->chunkCoordX != k || entity->chunkCoordY != l || entity->chunkCoordZ != i1)
+    if ((!entity->addedToChunk || entity->chunkCoordX != k || entity->chunkCoordY != l || entity->chunkCoordZ != i1)
+#if PLATFORM_DSI
+        // The dragon past the loaded chunks stays listed in the last loaded
+        // one it was in: saved (and unloaded) with that chunk, so it is
+        // never lost, and back where it flew to when that chunk loads again.
+        && !(entity->addedToChunk && entity->dsiBossOutsideViewFreeze() && getChunkIfExists(k, i1) == nullptr)
+#endif
+        )
     {
         if (entity->addedToChunk)
         {
@@ -5719,10 +5735,20 @@ int_t World::dsiFloodLight(EnumSkyBlock *type, int_t x, int_t y, int_t z)
                 w.chunks[i * 5 + j] = chunk;
             }
     }
+    // All 25 columns' section pointers, loaded by an earlier call on this
+    // window, still stand while no section of any chunk was created or
+    // removed since (g_chunkSectionLayoutSerial): a lighting pass floods
+    // thousands of cells of one window, and reloading 400 pointers was ~15%
+    // of each real fill.
+    static bool s_sectionsLoaded = false;
+    static unsigned s_sectionsSerial = 0;
+    const bool sectionsFresh = reuseChunks && s_sectionsLoaded && s_sectionsSerial == g_chunkSectionLayoutSerial;
     if (!lease.heap)
     {
         g_dsiFloodWindowWorld = this;
         s_windowTopology = topology;
+        if (!sectionsFresh)
+            s_sectionsLoaded = false;
     }
     if (w.chunks[12] == nullptr)
         return 0;
@@ -5796,17 +5822,28 @@ int_t World::dsiFloodLight(EnumSkyBlock *type, int_t x, int_t y, int_t z)
     };
     // The start cell and its four horizontal neighbours' columns (at most
     // three distinct ones) answer the check; most calls end there.
-    w.loadColumnAt(x, z);
-    if (((x - 1) >> 4) != (x >> 4)) w.loadColumnAt(x - 1, z);
-    if (((x + 1) >> 4) != (x >> 4)) w.loadColumnAt(x + 1, z);
-    if (((z - 1) >> 4) != (z >> 4)) w.loadColumnAt(x, z - 1);
-    if (((z + 1) >> 4) != (z >> 4)) w.loadColumnAt(x, z + 1);
+    if (!sectionsFresh)
+    {
+        w.loadColumnAt(x, z);
+        if (((x - 1) >> 4) != (x >> 4)) w.loadColumnAt(x - 1, z);
+        if (((x + 1) >> 4) != (x >> 4)) w.loadColumnAt(x + 1, z);
+        if (((z - 1) >> 4) != (z >> 4)) w.loadColumnAt(x, z - 1);
+        if (((z + 1) >> 4) != (z >> 4)) w.loadColumnAt(x, z + 1);
+    }
     const int_t oldLight = w.lightAt(x, y, z);
     const int_t newLight = w.targetAt(x, y, z);
     if (newLight == oldLight)
         return 0;
-    for (int_t c = 0; c < 25; ++c)
-        w.loadColumn(c);
+    if (!sectionsFresh)
+    {
+        for (int_t c = 0; c < 25; ++c)
+            w.loadColumn(c);
+        if (!lease.heap)
+        {
+            s_sectionsLoaded = true;
+            s_sectionsSerial = g_chunkSectionLayoutSerial;
+        }
+    }
     // Brightening sources wait at the top of the list while a darkening
     // runs up from the bottom (they cannot meet: neither half outgrows the
     // cells within 15 of the start).
@@ -5827,21 +5864,30 @@ int_t World::dsiFloodLight(EnumSkyBlock *type, int_t x, int_t y, int_t z)
             const int_t py = ((packed >> 6) & 63) - 32 + y;
             const int_t pz = ((packed >> 12) & 63) - 32 + z;
             const int_t level = (packed >> 18) & 15;
+            // As in the refill below: neighbours inside the cell's own section
+            // are read from it directly.
+            const int_t pc = w.column(px, pz);
+            const ExtendedBlockStorage *ps = pc >= 0 && py >= 0 && py < WorldHeight::HEIGHT
+                ? w.sections[pc * DsiFloodWindow::kSections + (py >> 4)] : nullptr;
+            const int_t lx = px & 15, ly = py & 15, lz = pz & 15;
             for (int_t side = 0; side < 6; ++side)
             {
                 int_t nx = px, ny = py, nz = pz;
+                bool inside;
                 switch (side)
                 {
-                    case 0: --nx; break;
-                    case 1: ++nx; break;
-                    case 2: --ny; break;
-                    case 3: ++ny; break;
-                    case 4: --nz; break;
-                    default: ++nz; break;
+                    case 0: --nx; inside = lx != 0; break;
+                    case 1: ++nx; inside = lx != 15; break;
+                    case 2: --ny; inside = ly != 0; break;
+                    case 3: ++ny; inside = ly != 15; break;
+                    case 4: --nz; inside = lz != 0; break;
+                    default: ++nz; inside = lz != 15; break;
                 }
                 if (ny < 0 || ny >= WorldHeight::HEIGHT)
                     continue;
-                const int_t neighbourLight = w.lightAt(nx, ny, nz);
+                const int_t neighbourLight = inside && ps != nullptr
+                    ? (w.sky ? ps->getExtSkylightValue(nx & 15, ny & 15, nz & 15) : ps->getExtBlocklightValue(nx & 15, ny & 15, nz & 15))
+                    : w.lightAt(nx, ny, nz);
                 if (neighbourLight == 0)
                     continue;
                 if (neighbourLight < level)
@@ -5892,24 +5938,45 @@ int_t World::dsiFloodLight(EnumSkyBlock *type, int_t x, int_t y, int_t z)
         const int_t py = ((packed >> 6) & 63) - 32 + y;
         const int_t pz = ((packed >> 12) & 63) - 32 + z;
         const int_t level = (packed >> 18) & 15;
-        if (level <= 1 || w.lightAt(px, py, pz) != level)
+        if (level <= 1)
+            continue;
+        // The listed cell's section, found once: the neighbours inside it
+        // (most of them) are read straight from it -- the same cells
+        // idAt()/lightAt() would find.
+        const int_t pc = w.column(px, pz);
+        const ExtendedBlockStorage *ps = pc >= 0 ? w.sections[pc * DsiFloodWindow::kSections + (py >> 4)] : nullptr;
+        const int_t lx = px & 15, ly = py & 15, lz = pz & 15;
+        if ((ps != nullptr ? (w.sky ? ps->getExtSkylightValue(lx, ly, lz) : ps->getExtBlocklightValue(lx, ly, lz))
+                           : w.lightAt(px, py, pz)) != level)
             continue;
         for (int_t side = 0; side < 6; ++side)
         {
             int_t nx = px, ny = py, nz = pz;
+            bool inside;
             switch (side)
             {
-                case 0: --nx; break;
-                case 1: ++nx; break;
-                case 2: --ny; break;
-                case 3: ++ny; break;
-                case 4: --nz; break;
-                default: ++nz; break;
+                case 0: --nx; inside = lx != 0; break;
+                case 1: ++nx; inside = lx != 15; break;
+                case 2: --ny; inside = ly != 0; break;
+                case 3: ++ny; inside = ly != 15; break;
+                case 4: --nz; inside = lz != 0; break;
+                default: ++nz; inside = lz != 15; break;
             }
             if (ny < 0 || ny >= WorldHeight::HEIGHT)
                 continue;
-            const int_t candidate = level - DsiFloodWindow::opacityOf(w.idAt(nx, ny, nz));
-            if (candidate > w.lightAt(nx, ny, nz))
+            int_t candidate, current;
+            if (inside && ps != nullptr)
+            {
+                const int_t sx = nx & 15, sy = ny & 15, sz = nz & 15;
+                candidate = level - DsiFloodWindow::opacityOf(ps->getExtBlockID(sx, sy, sz));
+                current = w.sky ? ps->getExtSkylightValue(sx, sy, sz) : ps->getExtBlocklightValue(sx, sy, sz);
+            }
+            else
+            {
+                candidate = level - DsiFloodWindow::opacityOf(w.idAt(nx, ny, nz));
+                current = w.lightAt(nx, ny, nz);
+            }
+            if (candidate > current)
             {
                 setLight(nx, ny, nz, candidate);
                 if (writeIndex < listSize)
@@ -6135,10 +6202,12 @@ int_t World::dsiStartLightFill()
             ++kept;
             continue;
         }
+        const unsigned layoutBefore = g_chunkSectionLayoutSerial;
         changed += dsiFloodLight(EnumSkyBlock::Block, cx, cy, cz);
         // That update can have created a section.
-        for (int_t c = 0; c < 25; ++c)
-            w.loadColumn(c);
+        if (g_chunkSectionLayoutSerial != layoutBefore)
+            for (int_t c = 0; c < 25; ++c)
+                w.loadColumn(c);
     }
     // The brighter ones are the sources of one fill.
     DsiLightFillSteps steps{w, fill, dsiLightFillRing.data(), static_cast<unsigned>(dsiLightFillRing.size()) - 1u};

@@ -1818,6 +1818,30 @@ bool Entity::isEntityInsideOpaqueBlock()
 	int_t blockX[2];
 	int_t blockY[2];
 	int_t blockZ[2];
+#if PLATFORM_DSI
+	// The six block coordinates are arithmetic on the position, the width and
+	// the eye height alone: a mob standing still asks for the same ones every
+	// tick (the blocks themselves are still read every time).
+	typedef std::uint32_t __attribute__((may_alias)) Word;
+	const Word *wx = reinterpret_cast<const Word *>(&posX);
+	const Word *wy = reinterpret_cast<const Word *>(&posY);
+	const Word *wz = reinterpret_cast<const Word *>(&posZ);
+	const std::uint32_t key[8] = {wx[0], wx[1], wy[0], wy[1], wz[0], wz[1],
+		*reinterpret_cast<const Word *>(&width), *reinterpret_cast<const Word *>(&eyeHeight)};
+	bool same = dsiOpaqueMemoValid;
+	for (int i = 0; i < 8 && same; ++i)
+		same = key[i] == dsiOpaqueMemoKey[i];
+	if (same)
+	{
+		for (int i = 0; i < 2; ++i)
+		{
+			blockX[i] = dsiOpaqueMemoBlocks[i];
+			blockY[i] = dsiOpaqueMemoBlocks[2 + i];
+			blockZ[i] = dsiOpaqueMemoBlocks[4 + i];
+		}
+	}
+	else
+#endif
 	for (int_t bit = 0; bit < 2; bit++)
 	{
 		const float f  = ((float)bit - 0.5f) * width * 0.8f;
@@ -1827,6 +1851,20 @@ bool Entity::isEntityInsideOpaqueBlock()
 		blockY[bit] = MathHelper::floor_double(posY + (double)eyeHeight + (double)f1);
 		blockZ[bit] = MathHelper::floor_double(posZ + (double)f2);
 	}
+#if PLATFORM_DSI
+	if (!same)
+	{
+		for (int i = 0; i < 8; ++i)
+			dsiOpaqueMemoKey[i] = key[i];
+		for (int i = 0; i < 2; ++i)
+		{
+			dsiOpaqueMemoBlocks[i] = blockX[i];
+			dsiOpaqueMemoBlocks[2 + i] = blockY[i];
+			dsiOpaqueMemoBlocks[4 + i] = blockZ[i];
+		}
+		dsiOpaqueMemoValid = true;
+	}
+#endif
 	const int_t zCount = blockZ[0] == blockZ[1] ? 1 : 2;
 	const int_t yCount = blockY[0] == blockY[1] ? 1 : 2;
 	const int_t xCount = blockX[0] == blockX[1] ? 1 : 2;

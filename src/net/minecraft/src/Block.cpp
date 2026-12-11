@@ -119,6 +119,19 @@
 #include "java/Random.h"
 #include "platform/PlatformCompat.h"
 #include <stdexcept>
+#if defined(DSI_PLATFORM)
+// Block-bound tests on the bit patterns (see dsi/math/DsiDoubleCompare.h).
+#include "dsi/math/DsiDoubleCompare.h"
+#define BOUND_GT0(v) dsiDouble::gtZero(v)
+#define BOUND_LT1(v) dsiDouble::ltOne(v)
+#define BOUND_EQ0(v) dsiDouble::eqZero(v)
+#define BOUND_EQ1(v) dsiDouble::eqOne(v)
+#else
+#define BOUND_GT0(v) ((v) > 0.0)
+#define BOUND_LT1(v) ((v) < 1.0)
+#define BOUND_EQ0(v) ((v) == 0.0)
+#define BOUND_EQ1(v) ((v) == 1.0)
+#endif
 
 StepSound *Block::soundPowderFootstep = nullptr;
 StepSound *Block::soundWoodFootstep = nullptr;
@@ -469,12 +482,12 @@ int_t Block::getMixedBrightnessForBlock(IBlockAccess *iblockaccess, int_t i, int
 
 bool Block::shouldSideBeRendered(IBlockAccess *iblockaccess, int_t i, int_t j, int_t k, int_t l)
 {
-	if (l == 0 && minY > 0.0) return true;
-	if (l == 1 && maxY < 1.0) return true;
-	if (l == 2 && minZ > 0.0) return true;
-	if (l == 3 && maxZ < 1.0) return true;
-	if (l == 4 && minX > 0.0) return true;
-	if (l == 5 && maxX < 1.0) return true;
+	if (l == 0 && BOUND_GT0(minY)) return true;
+	if (l == 1 && BOUND_LT1(maxY)) return true;
+	if (l == 2 && BOUND_GT0(minZ)) return true;
+	if (l == 3 && BOUND_LT1(maxZ)) return true;
+	if (l == 4 && BOUND_GT0(minX)) return true;
+	if (l == 5 && BOUND_LT1(maxX)) return true;
 	return !iblockaccess->isBlockOpaqueCube(i, j, k);
 }
 

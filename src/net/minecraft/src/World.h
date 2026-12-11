@@ -195,6 +195,11 @@ public:
 	bool isChunkLocalDecorationActive() const { return chunkLocalDecoration.isActive(); }
 	// The bound target itself, or nullptr when none is -- see
 	// ChunkLocalDecorationTarget::rawWindow().
+	// See ChunkLocalDecorationTarget::metadataColumns() (valid after the binding ends).
+	const std::uint32_t *chunkLocalMetadataColumns(const byte_t *buffer) const
+	{
+		return chunkLocalDecoration.metadataColumns(buffer);
+	}
 	const ChunkLocalDecorationTarget *chunkLocalDecorationTarget() const
 	{
 		return chunkLocalDecoration.isActive() ? &chunkLocalDecoration : nullptr;

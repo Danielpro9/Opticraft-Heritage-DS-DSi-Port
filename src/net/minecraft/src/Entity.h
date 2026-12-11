@@ -306,6 +306,10 @@ protected:
 public:
 	int_t ticksExisted;
 #if PLATFORM_DSI
+	// isEntityInsideOpaqueBlock(): the block coordinates of the last position.
+	std::uint32_t dsiOpaqueMemoKey[8] = {};
+	int_t dsiOpaqueMemoBlocks[6] = {};
+	bool dsiOpaqueMemoValid = false;
 	// handleLavaMovement() answer for the box it was last asked about.
 	int_t lavaMemoTick = -1;
 	bool lavaMemoResult = false;

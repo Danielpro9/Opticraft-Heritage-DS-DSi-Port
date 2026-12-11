@@ -159,6 +159,15 @@ int_t ConnectedTextures::peekTerrainTextureId()
 	return cachedTerrainTextureId.peek();
 }
 
+#ifdef DSI_LAB_HOOKS
+// ARM-emulated lab only (never in a game build): the terrain atlas id the
+// chunk builder sees, for meshing a section the way the console does.
+void dsiLabSetTerrainTextureId(int_t id)
+{
+	cachedTerrainTextureId.labSet(id);
+}
+#endif
+
 int_t ConnectedTextures::getCtmTextureId()
 {
 	if (renderEngine == nullptr)

@@ -149,6 +149,19 @@ public:
 			for (int_t n = 0; n < points; ++n)
 				out[n] = static_cast<terrain_noise_real_t>(static_cast<float>(src[n]) * (1.0f / 256.0f));
 		}
+		finishCache();
+	}
+
+	// The sums in integers (1/256 units), for a shaping pass that stays in
+	// integers: selector, low, high, each `points` long, same layout. A
+	// field's sum is only complete where the selector reads it (see
+	// buildFieldMasks()). Call finishCache() once done with them.
+	const std::int32_t *rawSums() const { return acc.data(); }
+	int_t pointCount() const { return points; }
+
+	// Keeps the finished columns for a neighbouring chunk (finish() does it).
+	void finishCache() const
+	{
 		if (cacheTag != nullptr && sizeY <= kCacheMaxY)
 		{
 			ColumnCache &cache = columnCache();

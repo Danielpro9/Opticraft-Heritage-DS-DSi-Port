@@ -123,6 +123,10 @@ public:
 	// softLimitUs: stop starting steps once this much has been used (the
 	// share of the slack generation takes while meshes are waiting too).
 	bool dsiServiceSlackGeneration(long_t budgetUs, long_t softLimitUs, bool &pending);
+	// Decoration in the vblank slack: the nearest chunk that can be decorated
+	// (its east/south neighbours loaded), within `nearChunks` of the player,
+	// is decorated before more terrain is generated. True if it ran a step.
+	bool dsiServiceSlackPopulate(long_t budgetUs, int_t nearChunks);
 #endif
 #if PLATFORM_DSI
 	// Warmup-only twin of serviceFrameGeneration() that skips its real-time

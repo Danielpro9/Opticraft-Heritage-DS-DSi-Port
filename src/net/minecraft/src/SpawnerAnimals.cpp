@@ -45,6 +45,12 @@
 #include "WorldChunkManager.h"
 #include "WorldHeight.h"
 
+// By day, monsters spawn only this many blocks or more under the top of their
+// column (and out of the sky's view): caves are not empty in daylight.
+#ifndef DSI_DAY_MONSTER_MIN_DEPTH
+#define DSI_DAY_MONSTER_MIN_DEPTH 4
+#endif
+
 // Construct-on-first-use: avoids static init order fiasco when EntityList registers
 // factories before this TU's statics are initialized.
 
@@ -207,10 +213,12 @@ int_t SpawnerAnimals::performSpawning(World *world, bool spawnHostiles, bool spa
         s_peacefulPhase = 0;
         attemptPeaceful = true;
     }
-    // Day: animals only; night: monsters only (user request -- animals out
-    // at night took the point out of a night, and the other way round).
+    // Day: animals, and monsters only underground (caves stay dark by day,
+    // as in the original game; the surface stays free of them -- see the
+    // underground test in the attempt loop). Night: monsters only (user
+    // request -- animals out at night took the point out of a night).
     const bool dsiDay = world->isDaytime();
-    spawnHostiles = spawnHostiles && attemptHostile && !dsiDay;
+    spawnHostiles = spawnHostiles && attemptHostile;
     spawnPeaceful = spawnPeaceful && attemptPeaceful && dsiDay;
     if (!spawnHostiles && !spawnPeaceful)
         return 0;
@@ -438,6 +446,15 @@ int_t SpawnerAnimals::performSpawning(World *world, bool spawnHostiles, bool spa
 #endif
                         if (!canCreatureTypeSpawnAtLocation(creatureType, world, x, y, z))
                             continue;
+#if PLATFORM_DSI
+                        // By day a monster only spawns in a cave: at least
+                        // DSI_DAY_MONSTER_MIN_DEPTH blocks under the top of its
+                        // column and out of the sky's view (its own darkness
+                        // test still applies, as at night).
+                        if (dsiDay && !creatureType.getPeacefulCreature() &&
+                            (y + DSI_DAY_MONSTER_MIN_DEPTH > world->getHeightValue(x, z) || world->canBlockSeeTheSky(x, y, z)))
+                            continue;
+#endif
 
                         const float spawnX = static_cast<float>(x) + 0.5f;
                         const float spawnY = static_cast<float>(y);

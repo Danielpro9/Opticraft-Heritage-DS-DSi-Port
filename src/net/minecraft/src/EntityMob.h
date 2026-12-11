@@ -34,5 +34,14 @@ protected:
 	float getBlockPathWeight(int_t x, int_t y, int_t z) override;
 	virtual bool isValidLightLevel();
 
+#if PLATFORM_DSI
+	// The brightness a subclass's onLivingUpdate() read just before calling
+	// EntityMob::onLivingUpdate() (zombie/skeleton sun check): the same call
+	// on the same position with nothing in between that moves the mob or
+	// changes the light, so it is used instead of reading it again.
+	float dsiBrightnessNow = 0.0f;
+	bool dsiBrightnessNowValid = false;
+#endif
+
 	int_t attackStrength;
 };

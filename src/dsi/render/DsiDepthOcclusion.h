@@ -43,6 +43,24 @@ namespace DsiDepthOcclusion
 	// (then nothing may be culled this frame).
 	bool beginFrame(const float *modelView, const float *projection, double eyeX, double eyeY, double eyeZ);
 
+	// Everything the frame's tests and draws read from the matrices and the
+	// eye: the fixed-point transform beginFrame() derives from them. Two
+	// frames with equal keys (and the same sections and occluders) give the
+	// same answer bit for bit, however their float inputs differ (view
+	// bobbing settling leaves changes far below the Q12 steps every frame).
+	struct FrameKey
+	{
+		std::int32_t r[9], t[3], base[3], kx, ky;
+		bool operator==(const FrameKey &o) const;
+	};
+	// The key of the frame beginFrame() last started (valid only after a
+	// beginFrame() that returned true).
+	const FrameKey &frameKey();
+	// The key beginFrame() would set up for these inputs, without touching
+	// the buffer; false where beginFrame() would return false.
+	bool computeFrameKey(const float *modelView, const float *projection, double eyeX, double eyeY, double eyeZ,
+		FrameKey &key);
+
 	// World-space integer box [min, max] (block corners).
 	bool testBoxVisible(int minX, int minY, int minZ, int maxX, int maxY, int maxZ);
 	void drawOccluder(int minX, int minY, int minZ, int maxX, int maxY, int maxZ);

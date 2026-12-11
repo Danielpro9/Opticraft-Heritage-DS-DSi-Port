@@ -89,7 +89,8 @@ bool ChunkProviderGenerate::decorateChunkLocalStep(int_t chunkX, int_t chunkZ, b
 		// decoration RNG/structure bounds, then open the vegetation pass.
 		WorldLoadTrace::step("decorate");
 
-		std::memset(metadata, 0, ChunkLocalDecorationTarget::BLOCK_COUNT);
+		// The metadata buffer is cleared by the bind below
+		// (ChunkLocalDecorationTarget::bind(): only the columns written last time).
 		seedChunkDecoration(random, chunkX, chunkZ);
 
 		structureBounds.clear();

@@ -3,12 +3,30 @@
 #include "Block.h"
 #include "Material.h"
 #include "World.h"
+#include "platform/world/ChunkLocalDecorationTarget.h"
 #include "java/Arithmetic.h"
 #include "platform/PlatformTuning.h"
 
 bool WorldGenReed::generate(World *world, Random &random, int_t i, int_t j, int_t k)
 {
 #if PLATFORM_DSI
+	// Decorating one chunk's buffer: a try places reed only next to water one
+	// block down, and the buffer's water lies at or below its highest block,
+	// highestNonAirY() (everything outside the buffer reads as air). Above it
+	// no try can place anything: the 20 tries' draws -- nextIntOffset(.., 4)
+	// is two nextInt(4), one step each -- are one LCG jump of 80 steps.
+	// (populationFootprintTopY() below only knows the world's chunks.)
+	if (const ChunkLocalDecorationTarget *target = world->chunkLocalDecorationTarget())
+	{
+		if (JavaArithmetic::intSub(j, 1) > target->highestNonAirY())
+		{
+			static ulong_t s_jumpMul = 0, s_jumpAdd = 0;
+			if (s_jumpMul == 0)
+				Random::lcgJump(80, s_jumpMul, s_jumpAdd);
+			random.advance(s_jumpMul, s_jumpAdd);
+			return true;
+		}
+	}
 	// Above all the terrain of the decoration's chunks (populationFootprintTopY():
 	// every try lands within 3 blocks of the chunk's centre, inside them), the
 	// block under each try is air, never water: no try places anything. Only

@@ -410,6 +410,18 @@ void ChunkProviderGenerate::heightmapPrepareBlend(int_t i, int_t j)
 		}
 	}
 #if PLATFORM_DSI
+	// heightmapColumns() runs four times a chunk on the same lattice: its
+	// fixed-point form is made once, here (the same rounding as it used).
+	for (int_t a = 0; a < 5; ++a)
+		for (int_t b = 0; b < 5; ++b)
+		{
+			const float base = liteLatticeShape[a][b].baseHeight;
+			const float variation = liteLatticeShape[a][b].heightVariation;
+			liteLatticeQ16[a][b][0] = static_cast<std::int32_t>(base * 65536.0f + (base < 0.0f ? -0.5f : 0.5f));
+			liteLatticeQ16[a][b][1] = static_cast<std::int32_t>(variation * 65536.0f + (variation < 0.0f ? -0.5f : 0.5f));
+		}
+#endif
+#if PLATFORM_DSI
 	noise->prepareChunkQ16(chunkBlockX, chunkBlockZ);
 	if (WorldGenProfile::terrainGenerator() == WorldGenProfile::kSimplified)
 		noise->prepareLatticeQ16(chunkBlockX, chunkBlockZ);
@@ -446,12 +458,11 @@ void ChunkProviderGenerate::heightmapColumns(byte_t *abyte0, int_t l0, int_t l1)
 	for (int_t a = 0; a < 5; ++a)
 		for (int_t b = 0; b < 5; ++b)
 		{
-			latticeQ16[a][b].baseHeight = static_cast<std::int32_t>(liteLatticeShape[a][b].baseHeight * 65536.0f +
-				(liteLatticeShape[a][b].baseHeight < 0.0f ? -0.5f : 0.5f));
-			latticeQ16[a][b].heightVariation = static_cast<std::int32_t>(liteLatticeShape[a][b].heightVariation * 65536.0f +
-				(liteLatticeShape[a][b].heightVariation < 0.0f ? -0.5f : 0.5f));
+			latticeQ16[a][b].baseHeight = liteLatticeQ16[a][b][0];
+			latticeQ16[a][b].heightVariation = liteLatticeQ16[a][b][1];
 		}
 	constexpr float kQ16ToStoneNoise = detailToStoneNoise / 65536.0f;
+	static_assert(kQ16ToStoneNoise == 6.0f / 65536.0f, "replaceBlocksForBiomeHeightmap() rebuilds stoneNoise with it");
 	// Worlds made with the option take the lighter column noise (the coarse
 	// continental octaves interpolated from the lattice); older worlds keep the
 	// per-column one they were generated with.
@@ -482,7 +493,9 @@ void ChunkProviderGenerate::heightmapColumns(byte_t *abyte0, int_t l0, int_t l1)
 			const int_t base = col * 128;
 			liteColumnTop[col] = static_cast<byte_t>(h < seaLevel ? seaLevel - 1 : h);
 			liteTerrainHeight[col] = static_cast<byte_t>(h);
-			stoneNoise[col] = static_cast<terrain_noise_real_t>(static_cast<float>(detailQ16) * kQ16ToStoneNoise);
+			// stoneNoise (detailQ16 * kQ16ToStoneNoise) is only read where
+			// replaceBlocksForBiomeHeightmap() falls back to the float depth;
+			// it works it out from liteDetailQ16 there.
 			liteDetailQ16[col] = detailQ16;
 
 			const bool cold = generatedTemperatures[col] < PLATFORM_HEIGHTMAP_FREEZE_TEMP;
@@ -635,6 +648,9 @@ void ChunkProviderGenerate::replaceBlocksForBiomeHeightmap(byte_t *blocks, Biome
 				}
 			}
 			if (!depthDone)
+				stoneNoise[columnIndex] = static_cast<terrain_noise_real_t>(
+					static_cast<float>(liteDetailQ16[columnIndex]) * (6.0f / 65536.0f));
+			if (!depthDone)
 #endif
 			depth = JavaArithmetic::floatToInt(
 				stoneNoise[columnIndex] / static_cast<terrain_noise_real_t>(3.0f)
@@ -677,7 +693,7 @@ void ChunkProviderGenerate::replaceBlocksForBiomeHeightmap(byte_t *blocks, Biome
 
 			for (int_t y = 4; y >= 0; --y)
 			{
-				if (y <= rand.nextInt5())
+				if (y <= rand.nextInt5Inline())
 					blocks[base + y] = bedrockId;
 			}
 		}

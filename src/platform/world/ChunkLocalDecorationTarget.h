@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "java/Type.h"
@@ -98,10 +99,29 @@ public:
     int_t getTopSolidOrLiquidBlock(int_t x, int_t z) const;
     // Upper bound for the highest stone in the buffer: the highest y holding
     // any non-air block, -1 for an empty buffer. Worked out on the first call
-    // after bind() and kept. Ore veins only ever replace stone, so one lying
-    // entirely above this changes nothing (placing blocks never lowers it
-    // below real stone, so a stale value is still a valid bound).
+    // after bind() and kept up to date by setBlock() (raised by any block
+    // placed above it; never lowered, so it stays an upper bound). Ore veins
+    // only ever replace stone, so one lying entirely above this changes
+    // nothing.
     int_t highestNonAirY() const;
+    // Whether a read can answer "stone" for air (a reserved structure cell,
+    // see setStructureAvoidanceEnabled()): highestNonAirY() is then not the
+    // highest block a read can see.
+    bool readsReservedCells() const
+    {
+        return structureAvoidanceEnabled && structureBounds != nullptr && !structureBounds->empty();
+    }
+
+    // The columns (bit localX << 4 | localZ) of `buffer` that may hold
+    // non-zero metadata: bind() clears the metadata buffer it is given, and
+    // only setBlock() writes non-zero values into it (the ore veins' raw
+    // writes store 0). nullptr when `buffer` is not the one last bound; the
+    // caller must then treat every column as possibly non-zero. Kept across
+    // reset(), so the chunk import after decoration can use it.
+    const std::uint32_t *metadataColumns(const byte_t *buffer) const
+    {
+        return buffer != nullptr && buffer == metadataTracked ? metadataColumnBits : nullptr;
+    }
 
 private:
     std::size_t index(int_t localX, int_t y, int_t localZ) const
@@ -119,4 +139,6 @@ private:
     byte_t *metadata = nullptr;
     const std::vector<StructureBoundingBox> *structureBounds = nullptr;
     bool structureAvoidanceEnabled = false;
+    std::uint32_t metadataColumnBits[8] = {};
+    const byte_t *metadataTracked = nullptr;
 };

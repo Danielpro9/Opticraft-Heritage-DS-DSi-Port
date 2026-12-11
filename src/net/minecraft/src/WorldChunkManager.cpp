@@ -114,10 +114,63 @@ WorldChunkManager::WorldChunkManager(long_t worldSeed, WorldType *worldType)
     if (useFastSource)
         initFastBiomeSource(worldSeed);
 #endif
+#if defined(DSI_BETA_TERRAIN)
+    if (WorldGenProfile::betaTerrain())
+        betaSource.reset(new BetaClimate::Source(worldSeed));
+#endif
 }
+
+#if defined(DSI_BETA_TERRAIN)
+// The climate biomes of the area as 1.2.5 ids, GenLayer's layout (index
+// j * width + i for (x + i, z + j)); step 4 for the coarse (quarter) scale.
+const std::vector<int_t> &WorldChunkManager::betaBiomeIdArea(int_t x, int_t z, int_t width, int_t height, int_t step)
+{
+    const std::size_t count = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    betaBiomeIds.resize(count);
+    if (step == 1)
+    {
+        betaScratch.resize(count);
+        const BetaChunkMemo *memo = nullptr;
+        if (width == 16 && height == 16)
+            for (const BetaChunkMemo &m : betaMemo)
+                if (m.valid && m.x == x && m.z == z)
+                    memo = &m;
+        if (memo != nullptr)
+            std::copy(memo->biome, memo->biome + 256, betaScratch.begin());
+        else
+            betaSource->area(x, z, width, height, nullptr, nullptr, betaScratch.data());
+        for (int_t i = 0; i < width; ++i)
+            for (int_t j = 0; j < height; ++j)
+                betaBiomeIds[static_cast<std::size_t>(j * width + i)] = BetaClimate::biomeId1_2_5(
+                    static_cast<BetaClimate::Biome>(betaScratch[static_cast<std::size_t>(i * height + j)]));
+    }
+    else
+    {
+        for (int_t i = 0; i < width; ++i)
+            for (int_t j = 0; j < height; ++j)
+                betaBiomeIds[static_cast<std::size_t>(j * width + i)] = BetaClimate::biomeId1_2_5(
+                    betaSource->biomeAt((x + i) * step, (z + j) * step));
+    }
+    return betaBiomeIds;
+}
+
+void WorldChunkManager::betaRememberChunk(int_t x, int_t z, const std::uint8_t *biome)
+{
+    BetaChunkMemo &m = betaMemo[betaMemoNext];
+    betaMemoNext = (betaMemoNext + 1) & 3;
+    m.x = x;
+    m.z = z;
+    std::copy(biome, biome + 256, m.biome);
+    m.valid = true;
+}
+#endif
 
 const std::vector<int_t> &WorldChunkManager::biomeIdArea(int_t x, int_t z, int_t width, int_t height)
 {
+#if defined(DSI_BETA_TERRAIN)
+    if (betaSource)
+        return betaBiomeIdArea(x, z, width, height, 1);
+#endif
 #if PLATFORM_FAST_BIOME_SOURCE
     if (useFastSource)
         return fastBiomeIdArea(x, z, width, height);
@@ -127,6 +180,10 @@ const std::vector<int_t> &WorldChunkManager::biomeIdArea(int_t x, int_t z, int_t
 
 const std::vector<int_t> &WorldChunkManager::coarseBiomeIdArea(int_t x, int_t z, int_t width, int_t height)
 {
+#if defined(DSI_BETA_TERRAIN)
+    if (betaSource)
+        return betaBiomeIdArea(x, z, width, height, 4);
+#endif
 #if PLATFORM_FAST_BIOME_SOURCE
     // The noise field has no separate coarse level, and giving the two different
     // sources would let decoration disagree with the terrain it decorates.
@@ -143,6 +200,10 @@ const std::vector<int_t> &WorldChunkManager::coarseBiomeIdArea(int_t x, int_t z,
 #if defined(DSI_PLATFORM)
 bool WorldChunkManager::warmCoarseBiomeTile(int_t x, int_t z, int_t width, int_t height)
 {
+#if defined(DSI_BETA_TERRAIN)
+    if (betaSource)
+        return false;
+#endif
 #if PLATFORM_FAST_BIOME_SOURCE
     if (useFastSource)
         return false;

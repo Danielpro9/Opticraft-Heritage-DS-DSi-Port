@@ -1,4 +1,6 @@
 #include "WorldGenBigTree.h"
+#include "WorldGenTrees.h"
+#include "platform/world/ChunkLocalDecorationTarget.h"
 #include "java/Arithmetic.h"
 #include "java/Math.h"
 
@@ -394,6 +396,19 @@ void WorldGenBigTree::setScale(double d, double d1, double d2)
 
 bool WorldGenBigTree::generate(World *world, Random &random, int_t i, int_t j, int_t k)
 {
+#if defined(DSI_NTR_BUILD)
+	// Plain DS terrain generation: a regular oak instead of the big one
+	// (~330k instructions each, against ~24k: ~3% of a chunk's generation).
+	// It takes the same single draw from the decoration's random as the big
+	// tree, and grows from its own, so the rest of the chunk's decoration is
+	// unchanged. Saplings the player grows keep the big tree.
+	if (world->chunkLocalDecorationTarget() != nullptr)
+	{
+		static WorldGenTrees s_regularOak(false);
+		Random own(random.nextLong());
+		return s_regularOak.generate(world, own, i, j, k);
+	}
+#endif
 	worldObj = world;
 	long_t l = random.nextLong();
 	field_881_b.setSeed(l);

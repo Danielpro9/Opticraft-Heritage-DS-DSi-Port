@@ -1079,6 +1079,16 @@ void RenderGlobal::renderEntities(Vec3D *vec3d, ICamera *icamera, float f)
 #if PLATFORM_DSI
 		if (entity1->dsiBossOutsideViewFreeze() && !forceRenderViewEntity)
 		{
+			// Seen only inside the visible chunk window (it flies a ring past it).
+			int_t radius = PLATFORM_VISIBLE_CHUNK_DIAMETER / 2;
+			if (radius < 1)
+				radius = 1;
+			const int_t dcx = JavaArithmetic::intShr(MathHelper::floor_double(entity1->posX), 4) -
+				JavaArithmetic::intShr(MathHelper::floor_double(entityliving->posX), 4);
+			const int_t dcz = JavaArithmetic::intShr(MathHelper::floor_double(entity1->posZ), 4) -
+				JavaArithmetic::intShr(MathHelper::floor_double(entityliving->posZ), 4);
+			if (dcx > radius || dcx < -radius || dcz > radius || dcz < -radius)
+				continue;
 			countEntitiesRendered++;
 			dsiDrawList.push_back(entity1);
 			continue;

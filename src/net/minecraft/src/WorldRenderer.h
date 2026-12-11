@@ -582,6 +582,14 @@ private:
 	bool dsiCropLod = false;
 	int_t dsiBuildPass;
 	int_t dsiBuildCursor;
+	// Two-pass opaque block loop (dsiBuildRendererStep()): cells drawn by a
+	// render type other than the plain cube are listed (type << 16 | cell)
+	// while the section is walked, then drawn type by type, so each shape's
+	// code runs in one go (the ARM9's 8 KB instruction cache held none of
+	// them across a mixed row). dsiDeferredPos: how many are drawn.
+	std::vector<std::uint32_t> dsiDeferredCells;
+	std::uint32_t dsiDeferredPos = 0;
+	bool dsiDeferredSorted = false;
 	// Which greedy face direction the opaque pass will sweep next, 0..6.
 	// DSI_GREEDY_FACE_COUNT means the greedy stage of this build is finished
 	// and the per-block loop owns the remaining budget. Mirrors PS2's

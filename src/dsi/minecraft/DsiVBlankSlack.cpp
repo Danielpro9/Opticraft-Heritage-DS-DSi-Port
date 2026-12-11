@@ -139,6 +139,21 @@ void dsiReportVBlankSlackIfDue()
 }
 }
 
+// Time the CPU spends blocked in swiWaitForVBlank() (frame pacing and the
+// swap): the only real idle time of a frame. F3's CPU share is the rest.
+namespace
+{
+std::uint64_t g_dsiIdleWaitUs = 0;
+void dsiIdleWaitForVBlank()
+{
+	const std::uint64_t t0 = PlatformCompat::getMonotonicMicros();
+	swiWaitForVBlank();
+	g_dsiIdleWaitUs += PlatformCompat::getMonotonicMicros() - t0;
+}
+}
+
+std::uint64_t dsiIdleWaitTotalUs() { return g_dsiIdleWaitUs; }
+
 void dsiArmVBlankSlackWork(bool armed)
 {
 	g_dsiSlackArmed = armed;
@@ -322,7 +337,19 @@ void dsiRunVBlankSlackWork()
 	if (provider != nullptr && !urgentWaiting && (!meshWaiting || s_passesSinceGeneration >= kGenEveryPasses))
 	{
 		const long share = meshWaiting ? budgetUs * kGenSharePct / 100 : budgetUs;
-		genRan = provider->dsiServiceSlackGeneration(budgetUs, share, genPending);
+		// A decoratable chunk near the player before more terrain (see
+		// dsiServiceSlackPopulate()): out of the same share, its last step
+		// may run past the deadline by one feature, hence the margin.
+		bool popRan = false;
+		if (share - DSI_SLACK_POPULATE_MARGIN_US >= 2000L)
+			popRan = provider->dsiServiceSlackPopulate(share - DSI_SLACK_POPULATE_MARGIN_US, DSI_SLACK_POPULATE_NEAR_CHUNKS);
+		const long genBudget = leftUs();
+		const long genShare = share - (budgetUs - genBudget);
+		if (genShare > 0)
+			genRan = provider->dsiServiceSlackGeneration(genBudget, genShare, genPending);
+		else
+			provider->dsiServiceSlackGeneration(0, 0, genPending);
+		genRan = genRan || popRan;
 	}
 	else if (provider != nullptr)
 	{
@@ -539,7 +566,7 @@ void dsiPaceFrameBeforeFlush()
 	if (periods > 0)
 		return;
 	dsiRunVBlankSlackWork();
-	swiWaitForVBlank();
+	dsiIdleWaitForVBlank();
 	++g_dsiPacedFrames;
 #endif
 }
@@ -571,7 +598,7 @@ void dsiWaitForSwapVBlank(std::uint64_t flushUs, long untilVBlankUs)
 			dsiReportVBlankSlackIfDue();
 		return;
 	}
-	swiWaitForVBlank();
+	dsiIdleWaitForVBlank();
 	dsiNoteVBlank();
 }
 

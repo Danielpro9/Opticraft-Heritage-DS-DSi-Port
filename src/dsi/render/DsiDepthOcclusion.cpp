@@ -111,6 +111,39 @@ namespace
 		return inRange;
 	}
 
+	// All 8 corners (every z >= kNear), as project() each. On the console the
+	// hardware divider runs the next corner's division while this one's
+	// multiplies and clamps run, instead of the CPU waiting out each
+	// division in turn: the same quotients, so the same screen positions.
+	// Returns whether every corner was in range.
+	inline bool projectAll(Corners &c)
+	{
+#if defined(DSI_PLATFORM) && !defined(DSI_DEPTH_OCCLUSION_HOST_TEST)
+		bool all = true;
+		div32_asynch(static_cast<std::int32_t>(1 << 30), c.z[0] >> 2);
+		for (int k = 0; k < 8; ++k)
+		{
+			const std::int32_t invz = div32_result();
+			if (k < 7)
+				div32_asynch(static_cast<std::int32_t>(1 << 30), c.z[k + 1] >> 2);
+			std::int64_t rx = (static_cast<std::int64_t>(c.vx[k]) * invz) >> 16;
+			std::int64_t ry = (static_cast<std::int64_t>(c.vy[k]) * invz) >> 16;
+			if (rx > kMaxRatioQ16) { rx = kMaxRatioQ16; all = false; }
+			if (rx < -kMaxRatioQ16) { rx = -kMaxRatioQ16; all = false; }
+			if (ry > kMaxRatioQ16) { ry = kMaxRatioQ16; all = false; }
+			if (ry < -kMaxRatioQ16) { ry = -kMaxRatioQ16; all = false; }
+			c.sx[k] = (W * 8) + ((static_cast<std::int32_t>(rx) * g_kx) >> 16);
+			c.sy[k] = (H * 8) - ((static_cast<std::int32_t>(ry) * g_ky) >> 16);
+		}
+		return all;
+#else
+		bool all = true;
+		for (int k = 0; k < 8; ++k)
+			all = project(c, k) && all;
+		return all;
+#endif
+	}
+
 	// Depth error of the Q12 rotation over the distance, plus a fixed 1/8.
 	inline std::int32_t depthSlack(std::int32_t z)
 	{
@@ -257,10 +290,8 @@ int buildOccluders(const std::uint64_t *bits, std::uint32_t *out)
 	return n;
 }
 
-bool beginFrame(const float *mv, const float *proj, double eyeX, double eyeY, double eyeZ)
+bool computeFrameKey(const float *mv, const float *proj, double eyeX, double eyeY, double eyeZ, FrameKey &key)
 {
-	g_valid = false;
-	g_stats = Stats();
 	// A plain symmetric perspective (gluPerspective): anything else -- an
 	// off-centre or orthographic projection -- and nothing is culled.
 	if (!(proj[11] < -0.99f && proj[11] > -1.01f) || proj[15] > 0.01f || proj[15] < -0.01f ||
@@ -277,26 +308,66 @@ bool beginFrame(const float *mv, const float *proj, double eyeX, double eyeY, do
 	if (mv[3] != 0.0f || mv[7] != 0.0f || mv[11] != 0.0f)
 		return false;
 
-	g_baseX = static_cast<int>(eyeX >= 0.0 ? eyeX : eyeX - 1.0);
-	g_baseY = static_cast<int>(eyeY >= 0.0 ? eyeY : eyeY - 1.0);
-	g_baseZ = static_cast<int>(eyeZ >= 0.0 ? eyeZ : eyeZ - 1.0);
-	const float dx = static_cast<float>(static_cast<double>(g_baseX) - eyeX);
-	const float dy = static_cast<float>(static_cast<double>(g_baseY) - eyeY);
-	const float dz = static_cast<float>(static_cast<double>(g_baseZ) - eyeZ);
+	key.base[0] = static_cast<int>(eyeX >= 0.0 ? eyeX : eyeX - 1.0);
+	key.base[1] = static_cast<int>(eyeY >= 0.0 ? eyeY : eyeY - 1.0);
+	key.base[2] = static_cast<int>(eyeZ >= 0.0 ? eyeZ : eyeZ - 1.0);
+	const float dx = static_cast<float>(static_cast<double>(key.base[0]) - eyeX);
+	const float dy = static_cast<float>(static_cast<double>(key.base[1]) - eyeY);
+	const float dz = static_cast<float>(static_cast<double>(key.base[2]) - eyeZ);
 	for (int a = 0; a < 3; ++a)
 	{
 		const float r0 = mv[a], r1 = mv[4 + a], r2 = mv[8 + a];
-		g_r[a][0] = static_cast<std::int32_t>(r0 * 4096.0f + (r0 >= 0.0f ? 0.5f : -0.5f));
-		g_r[a][1] = static_cast<std::int32_t>(r1 * 4096.0f + (r1 >= 0.0f ? 0.5f : -0.5f));
-		g_r[a][2] = static_cast<std::int32_t>(r2 * 4096.0f + (r2 >= 0.0f ? 0.5f : -0.5f));
+		key.r[a * 3 + 0] = static_cast<std::int32_t>(r0 * 4096.0f + (r0 >= 0.0f ? 0.5f : -0.5f));
+		key.r[a * 3 + 1] = static_cast<std::int32_t>(r1 * 4096.0f + (r1 >= 0.0f ? 0.5f : -0.5f));
+		key.r[a * 3 + 2] = static_cast<std::int32_t>(r2 * 4096.0f + (r2 >= 0.0f ? 0.5f : -0.5f));
 		const float t = mv[12 + a] + r0 * dx + r1 * dy + r2 * dz;
 		if (!(t > -64.0f && t < 64.0f))
 			return false;
-		g_t[a] = static_cast<std::int32_t>(t * 4096.0f);
+		key.t[a] = static_cast<std::int32_t>(t * 4096.0f);
+	}
+	key.kx = static_cast<std::int32_t>(proj[0] * (W * 8));
+	key.ky = static_cast<std::int32_t>(proj[5] * (H * 8));
+	return true;
+}
+
+bool FrameKey::operator==(const FrameKey &o) const
+{
+	for (int i = 0; i < 9; ++i)
+		if (r[i] != o.r[i])
+			return false;
+	return t[0] == o.t[0] && t[1] == o.t[1] && t[2] == o.t[2] && base[0] == o.base[0] &&
+		base[1] == o.base[1] && base[2] == o.base[2] && kx == o.kx && ky == o.ky;
+}
+
+namespace
+{
+FrameKey g_key;
+}
+
+const FrameKey &frameKey()
+{
+	return g_key;
+}
+
+bool beginFrame(const float *mv, const float *proj, double eyeX, double eyeY, double eyeZ)
+{
+	g_valid = false;
+	g_stats = Stats();
+	if (!computeFrameKey(mv, proj, eyeX, eyeY, eyeZ, g_key))
+		return false;
+	g_baseX = g_key.base[0];
+	g_baseY = g_key.base[1];
+	g_baseZ = g_key.base[2];
+	for (int a = 0; a < 3; ++a)
+	{
+		g_r[a][0] = g_key.r[a * 3 + 0];
+		g_r[a][1] = g_key.r[a * 3 + 1];
+		g_r[a][2] = g_key.r[a * 3 + 2];
+		g_t[a] = g_key.t[a];
 	}
 	g_partBudget = kPartsPerFrame;
-	g_kx = static_cast<std::int32_t>(proj[0] * (W * 8));
-	g_ky = static_cast<std::int32_t>(proj[5] * (H * 8));
+	g_kx = g_key.kx;
+	g_ky = g_key.ky;
 	std::memset(g_depth, kEmpty, sizeof(g_depth));
 	g_valid = true;
 	return true;
@@ -317,9 +388,9 @@ bool testBoxVisible(int minX, int minY, int minZ, int maxX, int maxY, int maxZ)
 	if (c.zMin < kNear)
 		return true;
 	std::int32_t x0 = 0x7FFFFFFF, x1 = -0x7FFFFFFF, y0 = 0x7FFFFFFF, y1 = -0x7FFFFFFF;
+	projectAll(c); // clamped corners only widen the rectangle's reach to the screen edge
 	for (int k = 0; k < 8; ++k)
 	{
-		project(c, k); // clamped corners only widen the rectangle's reach to the screen edge
 		x0 = std::min(x0, c.sx[k]);
 		x1 = std::max(x1, c.sx[k]);
 		y0 = std::min(y0, c.sy[k]);
@@ -445,11 +516,11 @@ void drawOccluderPart(int minX, int minY, int minZ, int maxX, int maxY, int maxZ
 	const int code = (farZ + 4095) >> 12;
 	if (code >= kEmpty)
 		return;
+	if (!projectAll(c))
+		return; // clamped corners would bend the outline: skip it
 	std::int32_t yMin = 0x7FFFFFFF, yMax = -0x7FFFFFFF;
 	for (int k = 0; k < 8; ++k)
 	{
-		if (!project(c, k))
-			return; // clamped corners would bend the outline: skip it
 		yMin = std::min(yMin, c.sy[k]);
 		yMax = std::max(yMax, c.sy[k]);
 	}

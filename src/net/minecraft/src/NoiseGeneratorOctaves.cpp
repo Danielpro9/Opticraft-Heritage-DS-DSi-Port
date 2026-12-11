@@ -209,3 +209,18 @@ TerrainNoiseBuffer &NoiseGeneratorOctaves::getBiomeGenForCoordsFloat(
                                      scaleX, static_cast<terrain_coord_real_t>(1.0f), scaleZ);
 }
 #endif
+
+#if defined(DSI_BETA_TERRAIN)
+float NoiseGeneratorOctaves::betaNoise2D(float x, float z) const
+{
+    float sum = 0.0f;
+    float frequency = 1.0f;
+    for (int_t i = 0; i < octaves; ++i)
+    {
+        sum += static_cast<float>(generatorCollection[static_cast<std::size_t>(i)]->getDropItemId(
+                   static_cast<perlin_real_t>(x * frequency), static_cast<perlin_real_t>(z * frequency))) / frequency;
+        frequency *= 0.5f;
+    }
+    return sum;
+}
+#endif

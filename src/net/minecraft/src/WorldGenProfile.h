@@ -28,7 +28,11 @@ enum : int
 {
 	kSimplifiedLegacy = 0,
 	kJava = 1,
-	kSimplified = 2
+	kSimplified = 2,
+	// Beta 1.7.3's own generator (DSI_BETA_TERRAIN builds only): climate
+	// biomes, 3D density terrain, caves, Beta's populate. Runs on the Java
+	// pipeline (javaTerrain() is true for it too); betaTerrain() tells it apart.
+	kBeta = 3
 };
 
 #if PLATFORM_DSI && PLATFORM_USE_HEIGHTMAP_TERRAIN
@@ -48,9 +52,15 @@ inline int defaultForNewWorlds()
 // branch is dead code the compiler drops from the image.
 inline int terrainGenerator() { return kSimplifiedLegacy; }
 inline constexpr bool javaTerrain() { return false; }
+inline constexpr bool betaTerrain() { return false; }
 #else
 int terrainGenerator();
 bool javaTerrain();
+#if defined(DSI_BETA_TERRAIN)
+bool betaTerrain();
+#else
+inline constexpr bool betaTerrain() { return false; }
+#endif
 #endif
 // Set from the world's level.dat before its biome source and chunk provider
 // are built (World's constructors).

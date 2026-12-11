@@ -1085,6 +1085,66 @@ void dsiNoteStageCost(const char *name, unsigned us)
 }
 }
 
+bool ChunkProvider::dsiServiceSlackPopulate(long_t budgetUs, int_t nearChunks)
+{
+#if PLATFORM_DEFERRED_POPULATE && PLATFORM_POPULATE_CHUNKS_PER_TICK > 0
+	// Log 8fd94995 / user report: chunks showed bare terrain for seconds and
+	// then their trees and snow. Decoration only ran in the tick, at most
+	// 4 ms there and less while terrain was being published, while the slack
+	// went to generating the next ring. A chunk that is ready and on screen
+	// now comes first: same decoration, only sooner.
+	if (populateQueue.empty() || budgetUs < 2000 || !generationCenterInitialized)
+		return false;
+	std::size_t pick = 0;
+	if (!populateMidChunk)
+	{
+		long_t bestDistance = -1;
+		for (std::size_t q = 0; q < populateQueue.size(); ++q)
+		{
+			const int_t qx = populateQueue[q].first, qz = populateQueue[q].second;
+			const long_t dx = qx - curChunkX, dz = qz - curChunkZ;
+			if (dx > nearChunks || dx < -nearChunks || dz > nearChunks || dz < -nearChunks)
+				continue;
+			if (!canPopulateChunk(qx, qz))
+				continue;
+			const long_t distance = dx * dx + dz * dz;
+			if (bestDistance < 0 || distance < bestDistance)
+			{
+				bestDistance = distance;
+				pick = q;
+			}
+		}
+		if (bestDistance < 0)
+			return false;
+		if (pick != 0)
+			std::swap(populateQueue[0], populateQueue[pick]);
+	}
+	const std::pair<int_t, int_t> coord = populateQueue.front();
+	const std::uint64_t key = chunkKey(coord.first, coord.second);
+	if (!canPopulateChunk(coord.first, coord.second))
+	{
+		populateQueue.pop_front();
+		populateQueued.erase(key);
+		populateMidChunk = false;
+		return false;
+	}
+	const long_t deadlineNs = System::nanoTime() + (long_t)budgetUs * 1000LL;
+	int_t stepsRun = 0;
+	const bool complete = populateDeferredBatch(coord.first, coord.second, 1 << 20, deadlineNs, stepsRun);
+	populateMidChunk = !complete;
+	if (complete)
+	{
+		populateQueue.pop_front();
+		populateQueued.erase(key);
+	}
+	return stepsRun > 0;
+#else
+	(void)budgetUs;
+	(void)nearChunks;
+	return false;
+#endif
+}
+
 bool ChunkProvider::dsiServiceSlackGeneration(long_t budgetUs, long_t softLimitUs, bool &pending)
 {
 	pending = false;

@@ -18,8 +18,15 @@ EntityMob::EntityMob(World *world)
 
 void EntityMob::onLivingUpdate()
 {
+#if PLATFORM_DSI
+	const float brightness = dsiBrightnessNowValid ? dsiBrightnessNow : getEntityBrightness(1.0f);
+	dsiBrightnessNowValid = false;
+	if (brightness > 0.5f)
+		entityAge += 2;
+#else
 	if (getEntityBrightness(1.0f) > 0.5f)
 		entityAge += 2;
+#endif
 	EntityCreature::onLivingUpdate();
 }
 

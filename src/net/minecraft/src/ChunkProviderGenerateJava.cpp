@@ -100,12 +100,37 @@ bool ChunkProviderGenerate::javaDensityStep(int_t chunkX, int_t chunkZ, int_t &c
 }
 
 // Java's initializeNoiseField() after its noise sampling: the biome blend and
-// the vertical shaping, into javaField (layout (x * 5 + z) * 17 + y).
+// the vertical shaping, into javaFieldQ16 (layout (x * 5 + z) * 17 + y).
+const ChunkProviderGenerate::JavaBiomeTerms &ChunkProviderGenerate::javaBiomeTermsFor(BiomeGenBase *biome,
+	int_t offset, bool halved)
+{
+	const int_t id = biome->biomeID & 0xff;
+	std::unique_ptr<JavaBiomeTerms[]> &table = javaBiomeTerms[static_cast<std::size_t>(id)];
+	if (!table)
+	{
+		table.reset(new JavaBiomeTerms[50]);
+		for (int_t o = 0; o < 25; ++o)
+		{
+			for (int_t h = 0; h < 2; ++h)
+			{
+				float weight = javaBiomeWeights[static_cast<std::size_t>(o)] / (biome->minHeight + 2.0f);
+				if (h != 0)
+					weight /= 2.0f;
+				JavaBiomeTerms &t = table[o * 2 + h];
+				t.weight = weight;
+				t.maxTimesWeight = biome->maxHeight * weight;
+				t.minTimesWeight = biome->minHeight * weight;
+			}
+		}
+	}
+	return table[offset * 2 + (halved ? 1 : 0)];
+}
+
 void ChunkProviderGenerate::javaShapeDensity()
 {
-	javaDensity->finish(javaSelector, javaLow, javaHigh);
-	if (javaField.size() < static_cast<std::size_t>(kNoiseWidth * kNoiseHeight * kNoiseDepth))
-		javaField.resize(static_cast<std::size_t>(kNoiseWidth * kNoiseHeight * kNoiseDepth));
+	const std::int32_t *const selectorSums = javaDensity->rawSums();
+	const std::int32_t *const lowSums = selectorSums + javaDensity->pointCount();
+	const std::int32_t *const highSums = selectorSums + javaDensity->pointCount() * 2;
 
 	if (javaBiomeWeights.empty())
 	{
@@ -142,14 +167,15 @@ void ChunkProviderGenerate::javaShapeDensity()
 				{
 					BiomeGenBase *neighbor = biomesForGeneration[
 						static_cast<std::size_t>(localX + offsetX + 2 + (localZ + offsetZ + 2) * (kNoiseWidth + 5))];
-					float weight = javaBiomeWeights[static_cast<std::size_t>(offsetX + 2 + (offsetZ + 2) * 5)] /
-						(neighbor->minHeight + 2.0f);
-					if (neighbor->minHeight > centerBiome->minHeight)
-						weight /= 2.0f;
-
-					averageMaxHeight += neighbor->maxHeight * weight;
-					averageMinHeight += neighbor->minHeight * weight;
-					totalWeight += weight;
+					// weight, maxHeight * weight and minHeight * weight depend only on
+					// the offset, the neighbour's biome and whether it is halved: the
+					// same floats, worked out once per biome instead of 625 soft-float
+					// divisions and 1250 multiplications a chunk.
+					const JavaBiomeTerms &terms = javaBiomeTermsFor(neighbor,
+						static_cast<int_t>(offsetX + 2 + (offsetZ + 2) * 5), neighbor->minHeight > centerBiome->minHeight);
+					averageMaxHeight += terms.maxTimesWeight;
+					averageMinHeight += terms.minTimesWeight;
+					totalWeight += terms.weight;
 				}
 			}
 
@@ -179,46 +205,53 @@ void ChunkProviderGenerate::javaShapeDensity()
 			++biomeNoiseIndex;
 
 			// The column's centre and height do not depend on y: worked out once
-			// a column (same expressions, same order: the same floats) instead
-			// of once a lattice point. Divisions by powers of two are the
-			// multiplications by their exact reciprocals: bit-identical, and a
-			// soft-float multiply instead of a soft-float divide.
+			// a column, in float as Java does (25 a chunk). The 17 lattice
+			// points below are Java's formula in Q16 integers on the density
+			// field's own integer sums (1/256 units), straight into the Q16
+			// lattice javaFillCells() interpolates: no soft-float a point, the
+			// same densities to within 1/65536 of a block's.
 			terrain_noise_real_t minHeight = static_cast<terrain_noise_real_t>(averageMinHeight);
 			const terrain_noise_real_t maxHeight = static_cast<terrain_noise_real_t>(averageMaxHeight);
 			minHeight += heightNoise * static_cast<terrain_noise_real_t>(0.2f);
 			minHeight = minHeight * static_cast<terrain_noise_real_t>(height) / static_cast<terrain_noise_real_t>(16.0f);
 			const terrain_noise_real_t center = static_cast<terrain_noise_real_t>(height) * static_cast<terrain_noise_real_t>(0.5f) +
 				minHeight * static_cast<terrain_noise_real_t>(4.0f);
-			for (int_t localY = 0; localY < height; ++localY)
+			const std::int32_t centerQ16 = static_cast<std::int32_t>(static_cast<float>(center) * 65536.0f);
+			const std::int32_t slopeQ16 = static_cast<std::int32_t>(12.0f / static_cast<float>(maxHeight) * 65536.0f);
+			for (int_t localY = 0; localY < height; ++localY, ++noiseIndex)
 			{
-				terrain_noise_real_t verticalOffset = (static_cast<terrain_noise_real_t>(localY) - center) *
-					static_cast<terrain_noise_real_t>(12.0f) / maxHeight;
-				if (verticalOffset < static_cast<terrain_noise_real_t>(0.0f))
-					verticalOffset *= static_cast<terrain_noise_real_t>(4.0f);
-
-				const terrain_noise_real_t low = javaLow[static_cast<std::size_t>(noiseIndex)] * static_cast<terrain_noise_real_t>(1.0f / 512.0f);
-				const terrain_noise_real_t high = javaHigh[static_cast<std::size_t>(noiseIndex)] * static_cast<terrain_noise_real_t>(1.0f / 512.0f);
-				const terrain_noise_real_t blend = (javaSelector[static_cast<std::size_t>(noiseIndex)] / static_cast<terrain_noise_real_t>(10.0f) +
-					static_cast<terrain_noise_real_t>(1.0f)) * static_cast<terrain_noise_real_t>(0.5f);
-				terrain_noise_real_t density;
-				if (blend < static_cast<terrain_noise_real_t>(0.0f))
-					density = low;
-				else if (blend > static_cast<terrain_noise_real_t>(1.0f))
-					density = high;
+				std::int32_t offset = static_cast<std::int32_t>(
+					(static_cast<std::int64_t>((localY << 16) - centerQ16) * slopeQ16) >> 16);
+				if (offset < 0)
+					offset *= 4;
+				// low / 512 and high / 512 in Q16: sum / 256 / 512 * 65536.
+				const std::int32_t sel = selectorSums[noiseIndex];
+				std::int32_t density;
+				if (sel < -2560)          // blend = (sel / 256 / 10 + 1) / 2 < 0
+					density = lowSums[noiseIndex] >> 1;
+				else if (sel > 2560)      // blend > 1
+					density = highSums[noiseIndex] >> 1;
 				else
-					density = low + (high - low) * blend;
-
-				density -= verticalOffset;
-				if (localY > height - 4)
 				{
-					const terrain_noise_real_t fade = static_cast<terrain_noise_real_t>(static_cast<float>(localY - (height - 4)) / 3.0f);
-					density = density * (static_cast<terrain_noise_real_t>(1.0f) - fade) + static_cast<terrain_noise_real_t>(-10.0f) * fade;
+					const std::int32_t low = lowSums[noiseIndex] >> 1;
+					const std::int32_t high = highSums[noiseIndex] >> 1;
+					const std::int32_t blendQ16 = sel * 64 / 5 + 32768; // sel / 5120 + 0.5
+					density = low + static_cast<std::int32_t>(
+						(static_cast<std::int64_t>(high - low) * blendQ16) >> 16);
 				}
-
-				javaField[static_cast<std::size_t>(noiseIndex++)] = density;
+				density -= offset;
+				// The top three layers fade to -10: (y - 13) / 3 of the way.
+				if (localY == height - 3)
+					density = density * 2 / 3 - 655360 / 3;
+				else if (localY == height - 2)
+					density = density / 3 - 655360 * 2 / 3;
+				else if (localY == height - 1)
+					density = -655360;
+				javaFieldQ16[noiseIndex] = density;
 			}
 		}
 	}
+	javaDensity->finishCache();
 }
 
 // Java's generateTerrain() interpolation, for the cell rows cellX in
@@ -234,19 +267,16 @@ void ChunkProviderGenerate::javaFillCells(byte_t *blocks, int_t firstCellX, int_
 	// side of it than in float -- a lone block at most.
 	const byte_t stoneId = static_cast<byte_t>(Block::stone->blockID);
 	const byte_t waterId = static_cast<byte_t>(Block::waterStill->blockID);
-	const TerrainNoiseBuffer &field = javaField;
-	const int_t firstColumn = firstCellX * kNoiseDepth;
-	const int_t endColumn = std::min<int_t>(endCellX + 1, kNoiseWidth) * kNoiseDepth;
-	std::int32_t q[kNoiseWidth * kNoiseDepth * kNoiseHeight];
-	for (int_t i = firstColumn * kNoiseHeight; i < endColumn * kNoiseHeight; ++i)
-	{
-		float v = static_cast<float>(field[static_cast<std::size_t>(i)]) * 65536.0f;
-		if (v > 2.0e9f) v = 2.0e9f;
-		if (v < -2.0e9f) v = -2.0e9f;
-		q[i] = static_cast<std::int32_t>(v);
-	}
+	// The shaping (javaShapeDensity() / betaShapeDensity()) wrote the Q16 lattice.
+	const std::int32_t *const q = javaFieldQ16;
 	const auto at = [&](int_t x, int_t z, int_t y) { return q[(x * kNoiseDepth + z) * kNoiseHeight + y]; };
 	const bool wordAligned = (reinterpret_cast<std::uintptr_t>(blocks) & 3u) == 0u;
+#if defined(DSI_BETA_TERRAIN)
+	// Beta 1.7.3: water up to y = 63 (sea level 64).
+	const int_t seaLevel = useBetaTerrain ? kSeaLevel + 1 : kSeaLevel;
+#else
+	constexpr int_t seaLevel = kSeaLevel;
+#endif
 
 	for (int_t cellX = firstCellX; cellX < endCellX && cellX < kCells; ++cellX)
 	{
@@ -272,7 +302,7 @@ void ChunkProviderGenerate::javaFillCells(byte_t *blocks, int_t firstCellX, int_
 				for (int_t subY = 0; subY < 8; ++subY)
 				{
 					const int_t y = cellY * 8 + subY;
-					const byte_t empty = y < kSeaLevel ? waterId : static_cast<byte_t>(0);
+					const byte_t empty = y < seaLevel ? waterId : static_cast<byte_t>(0);
 					std::int32_t left = density00;
 					std::int32_t right = density01;
 					const std::int32_t leftDelta = ((density10 >> 1) - (density00 >> 1)) >> 1;

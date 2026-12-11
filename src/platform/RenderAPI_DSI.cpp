@@ -20,6 +20,17 @@
 #include <new>
 #include <vector>
 
+// The dynamic light's decoded walk (RenderCapturedMesh::dsiDynSites) stops
+// matching once compiledCommands is rebuilt.
+static inline void dsiDropDynSites(RenderCapturedMesh& mesh)
+{
+#if !defined(DSI_NTR_BUILD)
+	std::vector<std::uint32_t>().swap(mesh.dsiDynSites);
+#else
+	(void)mesh;
+#endif
+}
+
 // -----------------------------------------------------------------------------
 // DSi RenderAPI backend -- maps the shared GL-shaped platform/RenderAPI.h
 // surface onto libnds's videoGL wrapper around the DS 3D engine.
@@ -219,6 +230,8 @@ long long g_dsiCullQuadsDrawn = 0, g_dsiCullQuadsSkippedFace = 0, g_dsiCullQuads
 int g_dsiGpuPolysMax = 0, g_dsiGpuVertsMax = 0;
 long long g_dsiGpuPolysSum = 0, g_dsiGpuVertsSum = 0;
 int g_dsiGpuSamples = 0;
+long long g_dsiGpuLoadSum = 0;
+int g_dsiGpuLoadFrames = 0;
 
 // Per-tile texture cache totals (defined with DsiTerrainTileCache below).
 int dsiTileReadyCount();
@@ -226,10 +239,16 @@ std::size_t dsiTileVramBytes();
 
 // Called once per frame from renderSubmitFrame() below, same cadence as
 // dsiReportDmaWaitIfDue() above.
+// Dynamic/daylight recolour of compiled meshes over the report window: words
+// walked, time spent, frames that hit the per-frame allowance.
+std::uint32_t g_dsiRelightWordsWindow = 0, g_dsiRelightUsWindow = 0, g_dsiRelightCappedFrames = 0;
 void dsiReportCapturedMeshReplayIfDue()
 {
 	if (++g_dsiMeshReplayFrames < 300)
 		return;
+	MC_LOG_INFO("dsi.perf", "relight words=%u/frame time=%uus/frame capped=%u frames\n",
+		(unsigned)(g_dsiRelightWordsWindow / 300u), (unsigned)(g_dsiRelightUsWindow / 300u), (unsigned)g_dsiRelightCappedFrames);
+	g_dsiRelightWordsWindow = g_dsiRelightUsWindow = g_dsiRelightCappedFrames = 0;
 	const int gpuSamples = g_dsiGpuSamples > 0 ? g_dsiGpuSamples : 1;
 	MC_LOG_INFO("dsi.perf", "gpu polys=%ld/%d verts=%ld/%d (avg/max of 2048/6144) cull drawn=%lld face=%lld frustum=%lld quads tiles=%d/%uB shed=%d/%d\n",
 		(long)(g_dsiGpuPolysSum / gpuSamples), g_dsiGpuPolysMax,
@@ -1990,23 +2009,6 @@ void dsiApplyFogTableIfDirty()
 	g_fogTableAppliedNear = g_fogFrustumNear;
 	g_fogTableAppliedFar = g_fogFrustumFar;
 	g_fogTableDirty = false;
-
-	// Diagnostic only, zero behavior change: real-hardware report is fog
-	// visibly flickering on/off every frame, even standing still, when
-	// fogStart/fogEnd/near/far have no legitimate reason to change frame to
-	// frame -- this should be rebuilding rarely (only on an actual distance
-	// change), not every frame. Logging every rebuild (not rate-limited,
-	// since it should be rare) answers directly from the next real debug.log
-	// whether this dirty-check is somehow re-triggering every frame (a
-	// software bug here) or the table is in fact stable and the flicker's
-	// cause is elsewhere (e.g. a hardware timing issue between the direct
-	// GFX_FOG_* register writes above and the GX FIFO's queued polygon
-	// commands, which this diagnostic can't see either way but at least
-	// rules in or out).
-	static int s_fogRebuildCount = 0;
-	MC_LOG_INFO("dsi", "fog table rebuild #%d: start=%.2f end=%.2f near=%.2f far=%.2f shift=%d offset=%d\n",
-		++s_fogRebuildCount, (double)g_fogStart, (double)g_fogEnd,
-		(double)g_fogFrustumNear, (double)g_fogFrustumFar, shift, offset);
 }
 
 // -----------------------------------------------------------------------------
@@ -2276,6 +2278,44 @@ std::size_t dsiTotalTextureVramBytes()
 	for (const DsiTexture& tex : g_textures)
 		total += textureVramBytes(tex);
 	return total;
+}
+
+// RAM held by textures' CPU-side data (pixel copy, index/LUT caches,
+// palettes): the total and the four largest, for the memdiag log line.
+std::size_t dsiFormatTextureRam(char *out, std::size_t capacity)
+{
+	if (out == nullptr || capacity == 0)
+		return 0;
+	struct Top { int name; std::size_t bytes; };
+	Top top[4] = {};
+	std::size_t total = 0;
+	unsigned count = 0;
+	for (std::size_t name = 1; name < g_textures.size(); ++name)
+	{
+		const DsiTexture &t = g_textures[name];
+		const std::size_t bytes = t.rgba.argb.capacity() * sizeof(t.rgba.argb[0]) + t.rgba.index.capacity() +
+			t.rgba.palette.capacity() * 2u + t.indexCache.capacity() + t.nearestLut.capacity() +
+			t.nearestMemo.capacity() * 4u + t.stablePalette.capacity() * 2u;
+		if (bytes == 0)
+			continue;
+		total += bytes;
+		++count;
+		for (int i = 0; i < 4; ++i)
+			if (bytes > top[i].bytes)
+			{
+				for (int k = 3; k > i; --k)
+					top[k] = top[k - 1];
+				top[i] = Top{static_cast<int>(name), bytes};
+				break;
+			}
+	}
+	const int n = std::snprintf(out, capacity, "texRam=%uKB in %u (top %d:%uKB%s %d:%uKB%s %d:%uKB%s %d:%uKB%s)",
+		static_cast<unsigned>(total / 1024), count,
+		top[0].name, static_cast<unsigned>(top[0].bytes / 1024), g_textures.size() > static_cast<std::size_t>(top[0].name) && top[0].name && g_textures[top[0].name].allocated ? "" : "!",
+		top[1].name, static_cast<unsigned>(top[1].bytes / 1024), g_textures.size() > static_cast<std::size_t>(top[1].name) && top[1].name && g_textures[top[1].name].allocated ? "" : "!",
+		top[2].name, static_cast<unsigned>(top[2].bytes / 1024), g_textures.size() > static_cast<std::size_t>(top[2].name) && top[2].name && g_textures[top[2].name].allocated ? "" : "!",
+		top[3].name, static_cast<unsigned>(top[3].bytes / 1024), g_textures.size() > static_cast<std::size_t>(top[3].name) && top[3].name && g_textures[top[3].name].allocated ? "" : "!");
+	return n > 0 && static_cast<std::size_t>(n) < capacity ? static_cast<std::size_t>(n) : 0;
 }
 
 // Same cost query as above, for one texture name's already-resolved GL id.
@@ -2615,6 +2655,18 @@ void dsiSampleGpuRamUsage()
 	if (verts > g_dsiGpuVertsMax)
 		g_dsiGpuVertsMax = verts;
 	++g_dsiGpuSamples;
+	// F3's window (its own, not the 300-frame perf report's).
+	const int load = polys * 6144 > verts * 2048 ? polys * 100 / 2048 : verts * 100 / 6144;
+	g_dsiGpuLoadSum += load;
+	++g_dsiGpuLoadFrames;
+}
+
+int dsiTakeGpuGeometryPercent()
+{
+	const int pct = g_dsiGpuLoadFrames > 0 ? (int)(g_dsiGpuLoadSum / g_dsiGpuLoadFrames) : 0;
+	g_dsiGpuLoadSum = 0;
+	g_dsiGpuLoadFrames = 0;
+	return pct;
 }
 
 void dsiAdvanceMeshRepack(DsiMeshRepackState &state, RenderStaticMesh &live, bool recompiled)
@@ -3782,6 +3834,13 @@ std::uint32_t dsiRelightCompiledMesh(RenderCapturedMesh& mesh)
 // a merged face: with the option on every corner carries its own COLOR,
 // g_dsiDynLightCompile), the same walk the daylight recolour does.
 bool g_dsiDynLightCompile = false;
+// Whether the section being built lies where the light can reach it (plus
+// one section of margin): only there do its quads get a colour per corner.
+// Elsewhere a quad keeps one colour (smaller mesh, less GX data every frame,
+// faster build); if the light comes near later, it still lights per face
+// until the section is rebuilt, as sections built before the light was held.
+bool g_dsiDynSectionInReach = true;
+inline bool dsiDynCompileOn() { return g_dsiDynLightCompile && g_dsiDynSectionInReach; }
 std::uint32_t g_dsiDynLightKey = 0;       // 0: no dynamic light this frame
 std::int32_t g_dsiDynLightX = 0, g_dsiDynLightY = 0, g_dsiDynLightZ = 0, g_dsiDynLightLevel = 0;
 std::int32_t g_dsiDrawOriginX = 0, g_dsiDrawOriginY = 0, g_dsiDrawOriginZ = 0;
@@ -3931,6 +3990,120 @@ std::uint32_t dsiDynWalkRange(std::uint32_t* words, std::uint32_t begin, std::ui
 	return i - begin;
 }
 
+// dsiDynWalkRange()'s decode of [begin, end), kept: for each COLOR word that
+// gets a colour, its index and the position of the vertex it is coloured at
+// (the same vertex the walk uses -- the first after it; a COLOR overwritten by
+// another before any vertex is never coloured and is left out). Three words a
+// site: index, x | y << 16, z.
+void dsiDynCollectSites(const std::uint32_t* words, std::uint32_t begin, std::uint32_t end, std::vector<std::uint32_t>& sites)
+{
+	std::int32_t px = 0, py = 0, pz = 0;
+	std::uint32_t colorAt = 0xFFFFFFFFu;
+	std::uint32_t i = begin;
+	while (i < end)
+	{
+		const std::uint32_t header = words[i++];
+		for (unsigned k = 0; k < 4u; ++k)
+		{
+			const unsigned id = (header >> (8u * k)) & 0xFFu;
+			bool vertex = false;
+			switch (id)
+			{
+				case 0x00: case 0x41:
+					break;
+				case 0x20:
+					colorAt = i++;
+					break;
+				case 0x23:
+					px = static_cast<std::int16_t>(words[i] & 0xFFFFu);
+					py = static_cast<std::int16_t>(words[i] >> 16);
+					pz = static_cast<std::int16_t>(words[i + 1] & 0xFFFFu);
+					i += 2;
+					vertex = true;
+					break;
+				case 0x24:
+					px = dsiSext10(words[i]) << 6;
+					py = dsiSext10(words[i] >> 10) << 6;
+					pz = dsiSext10(words[i] >> 20) << 6;
+					++i;
+					vertex = true;
+					break;
+				case 0x25:
+					px = static_cast<std::int16_t>(words[i] & 0xFFFFu);
+					py = static_cast<std::int16_t>(words[i] >> 16);
+					++i;
+					vertex = true;
+					break;
+				case 0x26:
+					px = static_cast<std::int16_t>(words[i] & 0xFFFFu);
+					pz = static_cast<std::int16_t>(words[i] >> 16);
+					++i;
+					vertex = true;
+					break;
+				case 0x27:
+					py = static_cast<std::int16_t>(words[i] & 0xFFFFu);
+					pz = static_cast<std::int16_t>(words[i] >> 16);
+					++i;
+					vertex = true;
+					break;
+				case 0x28:
+					px += dsiSext10(words[i]) >> 3;
+					py += dsiSext10(words[i] >> 10) >> 3;
+					pz += dsiSext10(words[i] >> 20) >> 3;
+					++i;
+					vertex = true;
+					break;
+				case 0x21: case 0x22: case 0x29: case 0x2A: case 0x2B: case 0x30: case 0x31: case 0x40:
+					++i;
+					break;
+				default:
+					return;
+			}
+			if (vertex && colorAt != 0xFFFFFFFFu)
+			{
+				sites.push_back(colorAt);
+				sites.push_back((static_cast<std::uint32_t>(px) & 0xFFFFu) | (static_cast<std::uint32_t>(py) << 16));
+				sites.push_back(static_cast<std::uint32_t>(pz));
+				colorAt = 0xFFFFFFFFu;
+			}
+		}
+	}
+}
+
+// dsiDynWalkRange() over the kept sites [first, last) of one group: the same
+// colour for every site, without decoding the commands again.
+void dsiDynWalkSites(std::uint32_t* words, const std::uint32_t* sites, std::uint32_t first, std::uint32_t last,
+	const DsiDynWalk& w, bool rewriteAll)
+{
+	std::uint32_t lastKey = 0xFFFFFFFFu, lastColor = 0;
+	for (std::uint32_t s = first; s < last; ++s)
+	{
+		const std::uint32_t* site = sites + s * 3u;
+		const std::uint32_t at = site[0];
+		const std::uint32_t word = words[at];
+		const unsigned tag = word >> 23;
+		if (tag == 0u || tag > g_dsiBasePaletteCount)
+			continue;
+		unsigned cell = (word >> 15) & 0xFFu;
+		const std::int32_t dx = static_cast<std::int16_t>(site[1] & 0xFFFFu) - w.lx;
+		const std::int32_t dy = static_cast<std::int16_t>(site[1] >> 16) - w.ly;
+		const std::int32_t dz = static_cast<std::int32_t>(site[2]) - w.lz;
+		const std::int32_t dyn = w.L - (((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy) + (dz < 0 ? -dz : dz) + 8) >> 4);
+		if (dyn > static_cast<std::int32_t>(cell & 15u))
+			cell = (cell & 0xF0u) | static_cast<unsigned>(dyn);
+		else if (!rewriteAll)
+			continue;
+		const std::uint32_t key = tag << 8 | cell;
+		if (key != lastKey)
+		{
+			const std::uint32_t rgb = g_dsiBasePalette[tag - 1u];
+			lastColor = dsiLitColor15(w.table[cell], (rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu);
+			lastKey = key;
+		}
+		words[at] = lastColor | (word & 0xFFFF8000u);
+	}
+}
+
 // Clusters (bit c) whose quads lie within the light's reach.
 std::uint8_t dsiDynClustersInReach(const DsiCompiledGroups& t, const DsiDynWalk& w)
 {
@@ -3989,6 +4162,45 @@ std::uint32_t dsiRelightCompiledMeshDyn(RenderCapturedMesh& mesh, std::uint32_t 
 	const std::uint8_t litBefore = mesh.dsiDynLitClusters;
 	const std::uint8_t todo = static_cast<std::uint8_t>(reach | litBefore);
 	mesh.dsiDynLitClusters = reach;
+	if (todo == 0u)
+		return 0;
+	// The decoded walk, built on the first visit (one ordinary walk) and
+	// reused while the light moves. Its result per site is the walk's.
+#if defined(DSI_NTR_BUILD)
+	// Plain DS: the decoding walk (per-face colours, few words a quad).
+	{
+		std::uint32_t walked = 0;
+		std::uint32_t begin = 0;
+		for (int g = 0; g < DsiCompiledGroups::kGroupCount; ++g)
+		{
+			const std::uint32_t end = t.endWord[g];
+			const int cluster = (g % DsiCompiledGroups::kCellCount) % DsiCompiledGroups::kClusterCount;
+			if (end > begin && end <= count && ((todo >> cluster) & 1u))
+				walked += dsiDynWalkRange(words, begin, end, w, ((litBefore >> cluster) & 1u) != 0u);
+			begin = end;
+		}
+		return walked;
+	}
+#else
+	constexpr std::uint32_t kHead = DsiCompiledGroups::kGroupCount + 1;
+	if (mesh.dsiDynSites.empty())
+	{
+		std::vector<std::uint32_t>& sites = mesh.dsiDynSites;
+		sites.reserve(kHead + static_cast<std::size_t>(count) * 3u / 2u + 3u);
+		sites.resize(kHead);
+		std::uint32_t groupBegin = 0;
+		for (int g = 0; g < DsiCompiledGroups::kGroupCount; ++g)
+		{
+			sites[g] = static_cast<std::uint32_t>((sites.size() - kHead) / 3u);
+			const std::uint32_t end = t.endWord[g];
+			if (end > groupBegin && end <= count)
+				dsiDynCollectSites(words, groupBegin, end, sites);
+			groupBegin = end;
+		}
+		sites[DsiCompiledGroups::kGroupCount] = static_cast<std::uint32_t>((sites.size() - kHead) / 3u);
+	}
+	const std::uint32_t* head = mesh.dsiDynSites.data();
+	const std::uint32_t* sites = head + kHead;
 	std::uint32_t walked = 0;
 	std::uint32_t begin = 0;
 	for (int g = 0; g < DsiCompiledGroups::kGroupCount; ++g)
@@ -3996,10 +4208,17 @@ std::uint32_t dsiRelightCompiledMeshDyn(RenderCapturedMesh& mesh, std::uint32_t 
 		const std::uint32_t end = t.endWord[g];
 		const int cluster = (g % DsiCompiledGroups::kCellCount) % DsiCompiledGroups::kClusterCount;
 		if (end > begin && end <= count && ((todo >> cluster) & 1u))
-			walked += dsiDynWalkRange(words, begin, end, w, ((litBefore >> cluster) & 1u) != 0u);
+		{
+			dsiDynWalkSites(words, sites, head[g], head[g + 1], w, ((litBefore >> cluster) & 1u) != 0u);
+			walked += end - begin; // what the decoding walk counted: the same pacing per frame
+		}
 		begin = end;
 	}
+	// The light has left this mesh: its sites go until it comes back.
+	if (dynKey == 0)
+		dsiDropDynSites(mesh);
 	return walked;
+#endif
 }
 
 std::uint32_t dsiCompiledVertexColorUncached(const RenderCapturedMesh& mesh, const std::uint8_t* vertex)
@@ -4332,9 +4551,9 @@ template <bool kFast>
 std::uint32_t dsiEmitCompactQuad(const RenderCapturedMesh& mesh, const std::uint8_t* quad, std::uint32_t texFormat,
 	std::uint32_t* out)
 {
-	if (texFormat == 0 && out != nullptr && !g_dsiDynLightCompile && dsiEmitFlatQuad<kFast>(mesh, quad, out))
+	if (texFormat == 0 && out != nullptr && !dsiDynCompileOn() && dsiEmitFlatQuad<kFast>(mesh, quad, out))
 		return 13;
-	if (out != nullptr && !g_dsiDynLightCompile)
+	if (out != nullptr && !dsiDynCompileOn())
 	{
 		const std::uint32_t words = dsiEmitAlignedQuad<kFast>(mesh, quad, texFormat, out);
 		if (words != 0)
@@ -4372,7 +4591,7 @@ std::uint32_t dsiEmitCompactQuad(const RenderCapturedMesh& mesh, const std::uint
 	{
 		const std::uint8_t* vertex = quad + (std::size_t)corner * dsiStride<kFast>(mesh);
 		const std::uint32_t color = dsiCompiledVertexColor(mesh, vertex);
-		if (corner == 0 || color != prevColor || g_dsiDynLightCompile)
+		if (corner == 0 || color != prevColor || dsiDynCompileOn())
 			push(FIFO_COLOR, 1, color, 0);
 
 		std::int32_t uvT16[2];
@@ -4544,6 +4763,7 @@ inline void dsiCompileSizeGroups(RenderCapturedMesh& mesh, DsiGroups& table)
 		running += words;
 	}
 	mesh.compiledCommands.clear();
+	dsiDropDynSites(mesh);
 #if defined(DSI_NTR_BUILD)
 	const std::size_t finalBytes = RenderNoInitAllocator<std::uint32_t>::roundedBytes(
 		static_cast<std::size_t>(running) * sizeof(std::uint32_t));
@@ -4558,6 +4778,7 @@ inline void dsiCompileSizeGroups(RenderCapturedMesh& mesh, DsiGroups& table)
 	}
 #endif
 	mesh.compiledCommands.resize(running);
+	dsiDropDynSites(mesh);
 }
 
 // A fresh group table: empty cells and clusters, the tile epoch the compile
@@ -4605,6 +4826,7 @@ bool dsiCompileCompactStep(RenderCapturedMesh& mesh, int vertexBudget, int& stag
 	if (cursor == 0)
 	{
 		mesh.compiledCommands.clear();
+		dsiDropDynSites(mesh);
 		mesh.compileQuadMeta.clear();
 		mesh.compileRecordPos = 0;
 		mesh.compileRecordEnd = 0;
@@ -4737,6 +4959,18 @@ void dsiSetDynamicLight(bool compilePerCorner, bool active, int x, int y, int z,
 	std::uint32_t key = static_cast<std::uint32_t>(x) * 73856093u ^ static_cast<std::uint32_t>(y) * 19349663u ^
 		static_cast<std::uint32_t>(z) * 83492791u ^ static_cast<std::uint32_t>(level) * 2654435761u;
 	g_dsiDynLightKey = key | 1u;
+}
+
+void dsiDynCompileSection(bool inStep, int x0, int y0, int z0)
+{
+	if (!inStep || !g_dsiDynLightCompile || g_dsiDynLightKey == 0)
+	{
+		g_dsiDynSectionInReach = true;
+		return;
+	}
+	auto axisGap = [](int p, int lo) { return p < lo ? lo - p : (p > lo + 16 ? p - (lo + 16) : 0); };
+	const int gap = axisGap(g_dsiDynLightX, x0) + axisGap(g_dsiDynLightY, y0) + axisGap(g_dsiDynLightZ, z0);
+	g_dsiDynSectionInReach = gap < g_dsiDynLightLevel - 1 + 16;
 }
 
 void dsiSetDrawOrigin(int x, int y, int z)
@@ -4881,7 +5115,7 @@ PLATFORM_NTR_HOT_CODE void dsiFastCompileDirect(RenderCapturedMesh& acc, const D
 		col[0] = dsiDirectColor(q.color, q.brightness);
 		col[1] = col[2] = col[3] = col[0];
 		alphaFirst = alphaLast = static_cast<std::uint8_t>(static_cast<std::uint32_t>(q.color) >> 24);
-		flat = !g_dsiDynLightCompile; // per-corner colours for the dynamic light
+		flat = !dsiDynCompileOn(); // per-corner colours for the dynamic light
 	}
 	else
 	{
@@ -4890,7 +5124,7 @@ PLATFORM_NTR_HOT_CODE void dsiFastCompileDirect(RenderCapturedMesh& acc, const D
 				q.brights != nullptr ? q.brights[k] : q.brightness);
 		alphaFirst = static_cast<std::uint8_t>(static_cast<std::uint32_t>(q.colors != nullptr ? q.colors[0] : q.color) >> 24);
 		alphaLast = static_cast<std::uint8_t>(static_cast<std::uint32_t>(q.colors != nullptr ? q.colors[3] : q.color) >> 24);
-		flat = !g_dsiDynLightCompile && col[1] == col[0] && col[2] == col[0] && col[3] == col[0];
+		flat = !dsiDynCompileOn() && col[1] == col[0] && col[2] == col[0] && col[3] == col[0];
 	}
 
 	// dsiFastCompileQuad()'s bookkeeping.
@@ -5026,7 +5260,7 @@ PLATFORM_NTR_HOT_CODE void dsiFastCompileDirect(RenderCapturedMesh& acc, const D
 		};
 		for (int k = 0; k < 4; ++k)
 		{
-			if (k == 0 || col[k] != col[k - 1] || g_dsiDynLightCompile)
+			if (k == 0 || col[k] != col[k - 1] || dsiDynCompileOn())
 			{
 				command(FIFO_COLOR);
 				out[words++] = col[k];
@@ -5317,6 +5551,7 @@ PLATFORM_NTR_ARM_CODE bool dsiRepackCapturedMeshStep(RenderCapturedMesh& mesh, i
 	if (mesh.primitive != RenderPrimitive::Quads || !mesh.positionIsV16)
 	{
 		mesh.compiledCommands.clear();
+		dsiDropDynSites(mesh);
 		stage = 2;
 		cursor = 0;
 		return true;
@@ -5341,6 +5576,7 @@ PLATFORM_NTR_ARM_CODE bool dsiRepackCapturedMeshStep(RenderCapturedMesh& mesh, i
 			// times as this is willing to -- give up exactly like a non-quad
 			// primitive does.
 			mesh.compiledCommands.clear();
+			dsiDropDynSites(mesh);
 			stage = 2;
 			cursor = 0;
 			return true;
@@ -5387,6 +5623,7 @@ PLATFORM_NTR_ARM_CODE bool dsiRepackCapturedMeshStep(RenderCapturedMesh& mesh, i
 	if (cursor == 0)
 	{
 		mesh.compiledCommands.assign((std::size_t)mesh.vertexCount * wordsPerVertex, 0u);
+		dsiDropDynSites(mesh);
 		mesh.dsiGroups.clear();
 	}
 	std::uint32_t* out = mesh.compiledCommands.data() + (std::size_t)cursor * wordsPerVertex;
@@ -5869,7 +6106,11 @@ __attribute__((noinline)) bool drawCapturedMeshFast(const RenderCapturedMesh& me
 		const std::uint32_t dynKey = dsiDynKeyForDraw();
 		if ((mesh.dsiLightGen != g_lightmapGeneration || mesh.dsiDynKey != dynKey) &&
 			g_dsiRelightWordsThisFrame < kDsiRelightWordsPerFrame)
+		{
+			const std::uint64_t relightStartUs = PlatformCompat::getMonotonicMicros();
 			g_dsiRelightWordsThisFrame += dsiRelightCompiledMeshDyn(const_cast<RenderCapturedMesh&>(mesh), dynKey);
+			g_dsiRelightUsWindow += static_cast<std::uint32_t>(PlatformCompat::getMonotonicMicros() - relightStartUs);
+		}
 	}
 	if (!mesh.compiledCommands.empty())
 	{
@@ -7225,6 +7466,9 @@ void renderSubmitFrame()
 	dsiReportDmaWaitIfDue();
 	dsiReportCapturedMeshReplayIfDue();
 	g_tileCache.createdThisFrame = 0;
+	g_dsiRelightWordsWindow += g_dsiRelightWordsThisFrame;
+	if (g_dsiRelightWordsThisFrame >= kDsiRelightWordsPerFrame)
+		++g_dsiRelightCappedFrames;
 	g_dsiRelightWordsThisFrame = 0;
 }
 
@@ -7720,3 +7964,24 @@ void dsiSetMobDrawDmaCategory(bool inMobDraw)
 }
 
 #endif // DSI_PLATFORM
+
+#ifdef DSI_LAB_HOOKS
+// ARM-emulated lab only (never in a game build): a texture slot that reads as
+// uploaded (resident, width x height) without any VRAM behind it.
+void dsiLabMakeTextureResident(int id, int width, int height)
+{
+	DsiTexture *tex = textureSlot(id);
+	if (tex == nullptr)
+		return;
+	tex->allocated = true;
+	tex->width = width;
+	tex->height = height;
+}
+
+// ARM-emulated lab only (never in a game build): the draw path's dynamic-light
+// recolour of one mesh, with the current light.
+std::uint32_t dsiLabRelightDyn(RenderCapturedMesh& mesh)
+{
+	return dsiRelightCompiledMeshDyn(mesh, g_dsiDynLightKey);
+}
+#endif

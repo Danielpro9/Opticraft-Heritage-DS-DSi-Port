@@ -140,6 +140,8 @@ bool dsiMenuTouchHeld();
 // to upload, which can only mean the banks were already full) that made a
 // guess not good enough here.
 std::size_t dsiTotalTextureVramBytes();
+// "texRam=..KB in N (top id:KB ...)": textures' CPU-side bytes (memdiag log; "!" = not in VRAM).
+std::size_t dsiFormatTextureRam(char *out, std::size_t capacity);
 
 // Same cost query, for one already-resolved GL texture id. 0 if `name` holds
 // nothing right now. See dsiTotalTextureVramBytes() above for the budget this
@@ -264,6 +266,9 @@ void dsiSetDynamicLight(bool compilePerCorner, bool active, int x, int y, int z,
 // The world origin of the section mesh about to be drawn (its vertices are
 // local to it), cleared after.
 void dsiSetDrawOrigin(int x, int y, int z);
+// Section builds: quads get per-corner dynamic-light colours only in a section
+// the light can reach (x0..z0 its corner); inStep false ends the build step.
+void dsiDynCompileSection(bool inStep, int x0, int y0, int z0);
 void dsiClearDrawOrigin();
 // Arms the per-group terrain guard for one section's draw (see
 // RenderAPI_DSI.cpp): nearViewer sections may use all but the HUD's share.
@@ -402,6 +407,15 @@ bool dsiSlackSchedulerServing();
 void dsiSlackNoteGeneration(bool ran, bool pending);
 void dsiSlackNoteMesh(bool ran, bool pending);
 bool dsiSlackGenerationStarved();
+// Slack-time decoration (DsiVBlankSlack.cpp): chunks within this many chunks
+// of the player are decorated before more terrain is generated; the margin is
+// kept back from the share for the last decoration step's overrun.
+#ifndef DSI_SLACK_POPULATE_NEAR_CHUNKS
+#define DSI_SLACK_POPULATE_NEAR_CHUNKS 2
+#endif
+#ifndef DSI_SLACK_POPULATE_MARGIN_US
+#define DSI_SLACK_POPULATE_MARGIN_US 1500L
+#endif
 bool dsiSlackMeshStarved();
 // The moment the current slack pass must be over (monotonic microseconds, 0 =
 // no deadline): every mesh-build step also stops there, so a step started
@@ -432,6 +446,12 @@ inline bool dsiMeshStepExpired(std::uint64_t stepStartUs, std::uint64_t nowUs, s
 // from swiWaitForVBlank() for it.
 void dsiPaceFrameBeforeFlush();
 void dsiNoteVBlank();
+// Running total of the time spent blocked waiting for a vblank (pacing and
+// swap), in microseconds: F3 takes the frame's CPU share as everything else.
+std::uint64_t dsiIdleWaitTotalUs();
+// The 3D engine's load over the frames since the last call: the larger of
+// polygon RAM (of 2048) and vertex RAM (of 6144) used per frame, in percent.
+int dsiTakeGpuGeometryPercent();
 // After the flush and the slack work: waits for the vblank the swap was queued
 // for, unless it has already begun (the slack ran past it). Waiting then would
 // idle a whole display period for a frame that is already up.

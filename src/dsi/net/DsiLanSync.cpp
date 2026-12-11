@@ -677,7 +677,7 @@ void sendWelcome(Minecraft *mc, int peer)
     // simplified generator as it was.
     const int terrainGen = info->getTerrainGenerator();
     w.u8((info->isMapFeaturesEnabled() ? 1 : 0) | (info->isHardcoreModeEnabled() ? 2 : 0) | (info->isLimitedWorld() ? 4 : 0) |
-         (terrainGen == 1 ? 8 : 0) | (terrainGen == 2 ? 16 : 0));
+         (terrainGen == 1 ? 8 : 0) | (terrainGen == 2 ? 16 : 0) | (terrainGen == 3 ? 24 : 0));
     w.u8(static_cast<std::uint32_t>(typeIndex));
     w.u8(static_cast<std::uint32_t>(dimensionOf(world) + 128));
     w.i64(world->getWorldTime());
@@ -1004,7 +1004,8 @@ void handleMessage(Minecraft *mc, int peer, std::uint8_t type, Reader &r)
             s_welcome.mapFeatures = (bits & 1) != 0;
             s_welcome.hardcore = (bits & 2) != 0;
             s_welcome.limited = (bits & 4) != 0;
-            s_welcome.terrainGenerator = (bits & 8) != 0 ? 1 : ((bits & 16) != 0 ? 2 : 0);
+            // 8 + 16 together: Beta 1.7.3 (3).
+            s_welcome.terrainGenerator = (bits & 24) == 24 ? 3 : ((bits & 8) != 0 ? 1 : ((bits & 16) != 0 ? 2 : 0));
             s_welcome.worldTypeIndex = static_cast<int>(r.u8());
             s_welcome.dim = static_cast<int>(r.u8()) - 128;
             s_welcome.time = r.i64();
@@ -1022,12 +1023,20 @@ void handleMessage(Minecraft *mc, int peer, std::uint8_t type, Reader &r)
                 return;
             }
 #if defined(DSI_NTR_BUILD)
-            if (s_welcome.terrainGenerator == 1)
+            if (s_welcome.terrainGenerator == 1 || s_welcome.terrainGenerator == 3)
             {
                 MC_LOG_WARN("lan", "sync: '%s' hosts a Java terrain world; this DS cannot build it\n",
                     s_welcome.hostName.c_str());
                 l.bye = true;
                 l.reason = "Java world: a DS can't join (DSi only)";
+                return;
+            }
+#endif
+#if !defined(DSI_BETA_TERRAIN)
+            if (s_welcome.terrainGenerator == 3)
+            {
+                l.bye = true;
+                l.reason = "Beta 1.7.3 world: needs the Beta ROM";
                 return;
             }
 #endif

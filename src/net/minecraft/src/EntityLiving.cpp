@@ -864,7 +864,22 @@ void EntityLiving::onUpdate()
 #else
 	onLivingUpdate();
 #endif
-#if PLATFORM_FLOAT_ENTITY_AI_MATH
+#if PLATFORM_DSI && PLATFORM_FLOAT_ENTITY_AI_MATH
+	// A mob that did not move this tick (x and z bit-identical to last tick's)
+	// has d = d1 = 0 and f = 0: the soft-float subtractions, squares and square
+	// root only matter for f > 0.05, which it cannot reach.
+	typedef std::uint32_t __attribute__((may_alias)) DsiWord;
+	const DsiWord *dsiPx = reinterpret_cast<const DsiWord *>(&posX), *dsiPpx = reinterpret_cast<const DsiWord *>(&prevPosX);
+	const DsiWord *dsiPz = reinterpret_cast<const DsiWord *>(&posZ), *dsiPpz = reinterpret_cast<const DsiWord *>(&prevPosZ);
+	const bool dsiStill = ((dsiPx[0] ^ dsiPpx[0]) | (dsiPx[1] ^ dsiPpx[1]) | (dsiPz[0] ^ dsiPpz[0]) | (dsiPz[1] ^ dsiPpz[1])) == 0u;
+	float d = 0.0f, d1 = 0.0f, f = 0.0f;
+	if (!dsiStill)
+	{
+		d = (float)(posX - prevPosX);
+		d1 = (float)(posZ - prevPosZ);
+		f = MathHelper::sqrt_float(d * d + d1 * d1);
+	}
+#elif PLATFORM_FLOAT_ENTITY_AI_MATH
 	const float d = (float)(posX - prevPosX);
 	const float d1 = (float)(posZ - prevPosZ);
 	float f = MathHelper::sqrt_float(d * d + d1 * d1);
@@ -918,6 +933,25 @@ void EntityLiving::onUpdate()
 		if (reverse)
 			f2 *= -1.0f;
 	}
+#if PLATFORM_DSI
+	// An angle bit-identical to its previous value (the mob did not turn)
+	// differs from it by exactly 0: neither loop runs, the soft-float
+	// subtraction and compares they start with are skipped.
+	auto dsiWrapPrev = [](float current, float &previous) __attribute__((always_inline))
+	{
+		std::uint32_t a, b;
+		std::memcpy(&a, &current, sizeof(a));
+		std::memcpy(&b, &previous, sizeof(b));
+		if (a == b)
+			return;
+		for (; current - previous < -180.0f; previous -= 360.0f) {}
+		for (; current - previous >= 180.0f; previous += 360.0f) {}
+	};
+	dsiWrapPrev(rotationYaw, prevRotationYaw);
+	dsiWrapPrev(renderYawOffset, prevRenderYawOffset);
+	dsiWrapPrev(rotationPitch, prevRotationPitch);
+	dsiWrapPrev(rotationYawHead, prevRotationYawHead);
+#else
 	for (; rotationYaw   - prevRotationYaw   < -180.0f; prevRotationYaw   -= 360.0f) {}
 	for (; rotationYaw   - prevRotationYaw   >= 180.0f; prevRotationYaw   += 360.0f) {}
 	for (; renderYawOffset - prevRenderYawOffset < -180.0f; prevRenderYawOffset -= 360.0f) {}
@@ -926,6 +960,7 @@ void EntityLiving::onUpdate()
 	for (; rotationPitch - prevRotationPitch >= 180.0f; prevRotationPitch += 360.0f) {}
 	for (; rotationYawHead - prevRotationYawHead < -180.0f; prevRotationYawHead -= 360.0f) {}
 	for (; rotationYawHead - prevRotationYawHead >= 180.0f; prevRotationYawHead += 360.0f) {}
+#endif
 	field_9360_w += f2;
 #if PLATFORM_DSI && DSI_MOB_TICK_PROFILE
 	if (dsiMobTick::active)

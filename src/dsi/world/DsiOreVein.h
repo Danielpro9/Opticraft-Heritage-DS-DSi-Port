@@ -100,12 +100,57 @@ inline int32_t inverseRadius(int32_t radius)
 #endif
 }
 
-inline int32_t squareQ16(int32_t a, int32_t centre, int32_t inverseRadius)
+// |t| >= 1.0 already saturates (t * t >> 16 >= 65536), and below that t * t
+// fits 32 unsigned bits: the same value without a 64-bit square.
+__attribute__((always_inline)) inline int32_t squareQ16(int32_t a, int32_t centre, int32_t inverseRadius)
 {
     const int32_t offset = a * 65536 + 32768 - centre;
     const int32_t t = static_cast<int32_t>((static_cast<int64_t>(offset) * inverseRadius) >> 16);
-    const int64_t sq = (static_cast<int64_t>(t) * t) >> 16;
-    return sq >= 65536 ? 65536 : static_cast<int32_t>(sq);
+    if (t >= 65536 || t <= -65536)
+        return 65536;
+    const uint32_t sq = (static_cast<uint32_t>(t) * static_cast<uint32_t>(t)) >> 16;
+    return sq >= 65536u ? 65536 : static_cast<int32_t>(sq);
+}
+
+// squareQ16(a, centre, inverseRadius) for a = from..to into out[0..]. The
+// offset steps by exactly 65536 a cell, so t = offset * inverse >> 16 steps by
+// exactly `inverse` (65536 * inverse is a multiple of 2^16): one product for
+// the first cell instead of one per cell, the same values.
+__attribute__((always_inline)) inline void squaresFrom(int32_t *out, int from, int to, int32_t centre, int32_t inverse)
+{
+    int32_t t = static_cast<int32_t>((static_cast<int64_t>(from * 65536 + 32768 - centre) * inverse) >> 16);
+    for (int a = from; a <= to; ++a, t += inverse)
+    {
+        if (t >= 65536 || t <= -65536)
+        {
+            *out++ = 65536;
+            continue;
+        }
+        const uint32_t sq = (static_cast<uint32_t>(t) * static_cast<uint32_t>(t)) >> 16;
+        *out++ = sq >= 65536u ? 65536 : static_cast<int32_t>(sq);
+    }
+}
+
+// squaresFrom() narrowed to the cells that can pass: |t| < 1.0 is one
+// contiguous run of a (t rises by `inverse` > 0 a cell), and every cell
+// outside it squares to the saturated 65536, which no sum below 65536 can
+// include. Writes the run's squares to out[0..] and narrows [from, to] to it;
+// false when it is empty. The cells skipped are exactly the ones the full
+// table's tests rejected, so the same cells pass, in the same order.
+__attribute__((always_inline)) inline bool squaresRange(int32_t *out, int &from, int &to, int32_t centre, int32_t inverse)
+{
+    int32_t t = static_cast<int32_t>((static_cast<int64_t>(from * 65536 + 32768 - centre) * inverse) >> 16);
+    int a = from;
+    while (a <= to && t <= -65536)
+    {
+        ++a;
+        t += inverse;
+    }
+    from = a;
+    for (; a <= to && t < 65536; ++a, t += inverse)
+        *out++ = static_cast<int32_t>((static_cast<uint32_t>(t) * static_cast<uint32_t>(t)) >> 16);
+    to = a - 1;
+    return from <= to;
 }
 
 // Rng must provide next26() and next27(): the two draws Random::nextDoubleFloat()
@@ -142,7 +187,6 @@ bool carve(Rng &rng, uint8_t *blocks, uint8_t *metadata, int numberOfBlocks, uin
         // d10 = (sin + 1) * d9 + 1; the half extent is d10 / 2 on every axis.
         const int32_t d10 = static_cast<int32_t>(((static_cast<int64_t>(tables->sine[l]) + 65536) * d9) >> 16) + 65536;
         const int32_t radius = d10 >> 1;
-        const int32_t inverse = inverseRadius(radius);
 
         const int i1 = (c6 - radius) >> 16, l1 = (c6 + radius) >> 16;
         const int j1 = (c7 - radius) >> 16, i2 = (c7 + radius) >> 16;
@@ -150,29 +194,28 @@ bool carve(Rng &rng, uint8_t *blocks, uint8_t *metadata, int numberOfBlocks, uin
         if (l1 - i1 >= 16 || i2 - j1 >= 16 || j2 - k1 >= 16)
             continue; // not reachable for veins up to kMaxBlocks; stay safe
 
-        const int xFrom = i1 > 0 ? i1 : 0, xTo = l1 < 15 ? l1 : 15;
-        const int zFrom = k1 > 0 ? k1 : 0, zTo = j2 < 15 ? j2 : 15;
-        const int yFrom = j1 > 0 ? j1 : 0, yTo = i2 < yLimit ? i2 : yLimit;
+        int xFrom = i1 > 0 ? i1 : 0, xTo = l1 < 15 ? l1 : 15;
+        int zFrom = k1 > 0 ? k1 : 0, zTo = j2 < 15 ? j2 : 15;
+        int yFrom = j1 > 0 ? j1 : 0, yTo = i2 < yLimit ? i2 : yLimit;
         // A step whose box lies outside the buffer (veins straddle chunk
         // edges) or wholly above the highest block writes nothing: its draws
         // are already taken.
         if (xFrom > xTo || zFrom > zTo || yFrom > yTo)
             continue;
+        // Only now, for a step with cells to test: about half the steps of a
+        // vein lie past the buffer's edge (veins centre 8 blocks into the
+        // next chunk), and this is the ARM9 divider's ~34-cycle wait.
+        const int32_t inverse = inverseRadius(radius);
 
         // Only the cells inside the buffer are ever looked up.
         int32_t squareX[16], squareY[16], squareZ[16];
-        for (int a = xFrom; a <= xTo; ++a)
-            squareX[a - xFrom] = squareQ16(a, c6, inverse);
-        for (int a = yFrom; a <= yTo; ++a)
-            squareY[a - yFrom] = squareQ16(a, c7, inverse);
-        for (int a = zFrom; a <= zTo; ++a)
-            squareZ[a - zFrom] = squareQ16(a, c8, inverse);
+        if (!squaresRange(squareX, xFrom, xTo, c6, inverse) || !squaresRange(squareY, yFrom, yTo, c7, inverse) ||
+            !squaresRange(squareZ, zFrom, zTo, c8, inverse))
+            continue;
 
         for (int x = xFrom; x <= xTo; ++x)
         {
             const int32_t sx = squareX[x - xFrom];
-            if (sx >= 65536)
-                continue;
             for (int y = yFrom; y <= yTo; ++y)
             {
                 const int32_t sxy = sx + squareY[y - yFrom];
@@ -234,31 +277,26 @@ bool carveAnywhere(Rng &rng, int numberOfBlocks, float d, float d1, float d2, fl
         const int32_t d9 = static_cast<int32_t>((static_cast<uint32_t>(high >> 10) * static_cast<uint32_t>(numberOfBlocks)) >> 4);
         const int32_t d10 = static_cast<int32_t>(((static_cast<int64_t>(tables->sine[l]) + 65536) * d9) >> 16) + 65536;
         const int32_t radius = d10 >> 1;
-        const int32_t inverse = inverseRadius(radius);
 
-        const int xFrom = (c6 - radius) >> 16, xTo = (c6 + radius) >> 16;
+        int xFrom = (c6 - radius) >> 16, xTo = (c6 + radius) >> 16;
         int yFrom = (c7 - radius) >> 16, yTo = (c7 + radius) >> 16;
-        const int zFrom = (c8 - radius) >> 16, zTo = (c8 + radius) >> 16;
+        int zFrom = (c8 - radius) >> 16, zTo = (c8 + radius) >> 16;
         if (xTo - xFrom >= 16 || yTo - yFrom >= 16 || zTo - zFrom >= 16)
             continue; // not reachable for veins up to kMaxBlocks; stay safe
         if (yFrom < 0) yFrom = 0;
         if (yTo > 127) yTo = 127;
         if (yFrom > yTo)
             continue;
+        const int32_t inverse = inverseRadius(radius);
 
         int32_t squareX[16], squareY[16], squareZ[16];
-        for (int a = xFrom; a <= xTo; ++a)
-            squareX[a - xFrom] = squareQ16(a, c6, inverse);
-        for (int a = yFrom; a <= yTo; ++a)
-            squareY[a - yFrom] = squareQ16(a, c7, inverse);
-        for (int a = zFrom; a <= zTo; ++a)
-            squareZ[a - zFrom] = squareQ16(a, c8, inverse);
+        if (!squaresRange(squareX, xFrom, xTo, c6, inverse) || !squaresRange(squareY, yFrom, yTo, c7, inverse) ||
+            !squaresRange(squareZ, zFrom, zTo, c8, inverse))
+            continue;
 
         for (int x = xFrom; x <= xTo; ++x)
         {
             const int32_t sx = squareX[x - xFrom];
-            if (sx >= 65536)
-                continue;
             for (int y = yFrom; y <= yTo; ++y)
             {
                 const int32_t sxy = sx + squareY[y - yFrom];

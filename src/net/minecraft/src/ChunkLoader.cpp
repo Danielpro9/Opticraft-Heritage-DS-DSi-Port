@@ -183,6 +183,7 @@ namespace
 					if (storage[sectionIndex] == nullptr)
 					{
 						storage[sectionIndex] = new ExtendedBlockStorage(sectionIndex << 4);
+						++g_chunkSectionLayoutSerial;
 						sectionBlocks[sectionIndex] = &storage[sectionIndex]->func_48692_g();
 					}
 

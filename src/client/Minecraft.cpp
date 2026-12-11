@@ -1281,6 +1281,9 @@ void Minecraft::run()
 
                 const long_t swapStartNs = System::nanoTime();
 #if PLATFORM_DSI
+                const std::uint64_t dsiIdleBeforeUs = dsiIdleWaitTotalUs();
+#endif
+#if PLATFORM_DSI
                 // Lets this swap (and only this one -- not the loading-screen or
                 // startup swaps) spend its wait for the vblank building chunk
                 // meshes; see dsi/minecraft/DsiVBlankSlack.cpp.
@@ -1296,7 +1299,13 @@ void Minecraft::run()
 #endif
                 ClientProfiler::displayUpdate(System::nanoTime() - swapStartNs);
                 const long_t swapEndNs = System::nanoTime();
+#if PLATFORM_DSI
+                // Only the vblank wait is idle: the swap also runs the
+                // slack-time mesh building, which is CPU work.
+                cpuGpuSwapNs += (long_t)(dsiIdleWaitTotalUs() - dsiIdleBeforeUs) * 1000L;
+#else
                 cpuGpuSwapNs += swapEndNs - swapStartNs;
+#endif
                 cpuGpuFrameNs += swapEndNs - l1;
 
                 if (thePlayer != nullptr && thePlayer->isEntityInsideOpaqueBlock())
@@ -1417,8 +1426,17 @@ void Minecraft::run()
 #endif
                     if (cpuGpuFrameNs > 0L)
                     {
+#if PLATFORM_DSI
+                        // CPU: share of the frame not blocked on the vblank.
+                        // GPU: the 3D engine's real load, the share of its
+                        // per-frame polygon/vertex RAM (2048/6144) used.
+                        const double idle = (double)cpuGpuSwapNs / (double)cpuGpuFrameNs;
+                        cpuUsagePercent = (float)(100.0 * (1.0 - (idle > 1.0 ? 1.0 : idle)));
+                        gpuUsagePercent = (float)dsiTakeGpuGeometryPercent();
+#else
                         gpuUsagePercent = (float)(100.0 * (double)cpuGpuSwapNs / (double)cpuGpuFrameNs);
                         cpuUsagePercent = 100.0f - gpuUsagePercent;
+#endif
                     }
                     cpuGpuFrameNs = 0L;
                     cpuGpuSwapNs = 0L;
@@ -2596,11 +2614,6 @@ void Minecraft::runTick()
                     dsiGetStackLowWater(), dsiGetStackLowSite());
                 if (s_dsiMemtrendCount % 10 == 1)
                 {
-                    // Container sizes that could grow without bound, so a log
-                    // that shows inUse climbing says which of them climbs too.
-                    char diag[512];
-                    theWorld->formatMemDiag(diag, sizeof(diag));
-                    MC_LOG_INFO("dsi.perf", "memdiag %s\n", diag);
 #if DSI_HEAP_PROFILE
                     dsiHeapProfileReport();
 #endif

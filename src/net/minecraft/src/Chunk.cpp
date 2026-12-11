@@ -227,6 +227,20 @@ void Chunk::importGeneratedSections(const byte_t *blocks, std::size_t blockCount
 	// line), all of which stay cached while x runs across them, and each source
 	// column (16 aligned bytes) is read once, as four words -- an all-air
 	// column, most of the world above ground, costs four loads and a compare.
+	// Chunk-local decoration knows which columns it wrote non-zero metadata
+	// to (ChunkLocalDecorationTarget::metadataColumns()): the word path reads
+	// only those, and none at all when there are none.
+	const std::uint32_t *metaColumns = metadata != nullptr && worldObj != nullptr
+		? worldObj->chunkLocalMetadataColumns(metadata) : nullptr;
+	const std::uint8_t *wordMetadata = reinterpret_cast<const std::uint8_t *>(metadata);
+	if (metaColumns != nullptr)
+	{
+		std::uint32_t any = 0;
+		for (int_t word = 0; word < 8; ++word)
+			any |= metaColumns[word];
+		if (any == 0u)
+			wordMetadata = nullptr;
+	}
 	for (int_t sectionIndex = firstSection; sectionIndex < endSection; ++sectionIndex)
 	{
 		const int_t sectionBaseY = sectionIndex << 4;
@@ -246,7 +260,7 @@ void Chunk::importGeneratedSections(const byte_t *blocks, std::size_t blockCount
 		{
 			// See dsi/world/DsiChunkImport.h.
 			const std::uint32_t acc = DsiChunkImport::importSection(
-				reinterpret_cast<const std::uint8_t *>(blocks), reinterpret_cast<const std::uint8_t *>(metadata),
+				reinterpret_cast<const std::uint8_t *>(blocks), wordMetadata,
 				sectionBaseY, s_importCounts,
 				[&](std::uint8_t *&ids, std::uint8_t *&nibbles)
 				{
@@ -259,7 +273,7 @@ void Chunk::importGeneratedSections(const byte_t *blocks, std::size_t blockCount
 					g_dsiBuildChunkAllocUs += PlatformCompat::getMonotonicMicros() - allocStartUs;
 					++g_dsiBuildChunkAllocs;
 					return true;
-				});
+				}, metaColumns);
 			blockTotal = static_cast<int_t>(acc & 0xffffu);
 			tickTotal = static_cast<int_t>(acc >> 16);
 		}
@@ -466,6 +480,7 @@ Chunk::~Chunk()
 		delete storageArrays[section];
 		storageArrays[section] = nullptr;
 	}
+	++g_chunkSectionLayoutSerial;
 }
 
 bool Chunk::isAtLocation(int_t i, int_t j)
@@ -540,6 +555,7 @@ void Chunk::setStorageArrays(ExtendedBlockStorage *const *storage, int_t count)
             delete storageArrays[section];
         storageArrays[section] = incoming[section];
         ++blockSectionRevision[section];
+        ++g_chunkSectionLayoutSerial;
 #if PLATFORM_DSI
         noteWholeSection(section);
 #endif
@@ -561,7 +577,10 @@ ExtendedBlockStorage *Chunk::ensureBlockStorage(int_t sectionY)
 	if (sectionY < 0 || sectionY >= SECTION_COUNT)
 		return nullptr;
 	if (storageArrays[sectionY] == nullptr)
+	{
 		storageArrays[sectionY] = new ExtendedBlockStorage(sectionY << 4);
+		++g_chunkSectionLayoutSerial;
+	}
 	return storageArrays[sectionY];
 }
 
@@ -572,6 +591,7 @@ void Chunk::clearBlockStorage(int_t sectionY)
 	delete storageArrays[sectionY];
 	storageArrays[sectionY] = nullptr;
 	++blockSectionRevision[sectionY];
+	++g_chunkSectionLayoutSerial;
 #if PLATFORM_DSI
 	noteWholeSection(sectionY);
 #endif
@@ -674,6 +694,8 @@ PLATFORM_NTR_ARM_CODE void Chunk::generateSkylightMap(const std::uint32_t *colum
 		// reached 0. Y-major has to track that across columns to keep the same
 		// early exit, otherwise it would keep sweeping layers that write nothing.
 		int_t liveColumns = 0;
+		std::uint8_t liveList[256];
+		int_t liveCount = 0;
 #if PLATFORM_BATCH_INITIAL_SKYLIGHT_RENDER_UPDATES
 		// Below scanTop and at or above every selected column's height, each
 		// selected column is in phase 2 (open sky): the same light written on
@@ -691,6 +713,18 @@ PLATFORM_NTR_ARM_CODE void Chunk::generateSkylightMap(const std::uint32_t *colum
 		SkyWord openMask[32];
 		bool openLayerReady = false;
 		bool openLayerAny = false;
+#if defined(DSI_NTR_BUILD)
+		// The mixed layers below openSkyFrom (see the per-layer branch).
+		bool mixedReady = false;
+		SkyWord p2ValueWords[32];
+		SkyWord p2MaskWords[32];
+		std::uint8_t *const p2Value = reinterpret_cast<std::uint8_t *>(p2ValueWords);
+		std::uint8_t *const p2Mask = reinterpret_cast<std::uint8_t *>(p2MaskWords);
+		std::uint8_t p2Order[256];
+		int_t p2Count = 0, p2Next = 0;
+		std::uint8_t p3List[256];
+		int_t p3Count = 0;
+#endif
 #endif
 
 		for (int_t y = scanTop; y > 0; --y)
@@ -746,65 +780,56 @@ PLATFORM_NTR_ARM_CODE void Chunk::generateSkylightMap(const std::uint32_t *colum
 			}
 #endif
 
-			for (int_t z = 0; z < 16; ++z)
+			// Below scanTop only columns whose light is still above 0 can write
+			// anything (every phase is gated on light > 0 and none raises it), so
+			// those layers visit the live list -- ascending column index, the
+			// order of the full z/x sweep -- instead of all 256 columns.
+			// getBlockLightOpacity() of this layer's cells: the layer's section
+			// is already at hand (y is in range and x/z local), so no bounds
+			// checks or section lookup per cell.
+			auto layerOpacity = [section, y](int_t x, int_t z) __attribute__((always_inline)) -> int_t
 			{
-				for (int_t x = 0; x < 16; ++x)
+				if (section == nullptr)
+					return 0;
+				const int_t id = section->getExtBlockID(x, y & 15, z);
+				return validBlockId(id) ? Block::lightOpacity[id] : 0;
+			};
+			auto skyColumn = [&](const int_t columnIndex) __attribute__((always_inline))
+			{
+				const int_t x = columnIndex & 15;
+				const int_t z = columnIndex >> 4;
+				const int_t columnHeight = heightMap[columnIndex];
+				int_t light = columnLight[columnIndex];
+
+				// Phase 1: the topmost scanned block seeds the column.
+				if (y == scanTop)
 				{
-					const int_t columnIndex = z << 4 | x;
-					if (!skylightColumnSelected(columnMask, columnIndex))
-						continue;
-					const int_t columnHeight = heightMap[columnIndex];
-					int_t light = columnLight[columnIndex];
-
-					// Phase 1: the topmost scanned block seeds the column.
-					if (y == scanTop)
-					{
-						light = 15 - getBlockLightOpacity(x, scanTop, z);
-						if (light < 0)
-							light = 0;
-						columnLight[columnIndex] = (byte_t)light;
-						if (light > 0)
-							++liveColumns;
-						// Only a value that changes dirties the section (an unchanged one
-						// re-marked it and its neighbours for a rebuild that drew the same).
-						if (light > 0 && section != nullptr && section->getExtSkylightValue(x, scanTop & 15, z) != light)
-						{
-							section->setExtSkylightValue(x, scanTop & 15, z, light);
-							wroteLayer = true;
-#if !PLATFORM_BATCH_INITIAL_SKYLIGHT_RENDER_UPDATES
-							worldObj->markBlockAsNeedsUpdate(JavaArithmetic::intAdd(JavaArithmetic::intShl(xPosition, 4), x), scanTop, JavaArithmetic::intAdd(JavaArithmetic::intShl(zPosition, 4), z));
-#endif
-						}
-						// A column whose top block is opaque puts heightMap at
-						// scanTop + 1, and the original ran its attenuating pass
-						// over scanTop as well. Fall through to phase 3 for it.
-						if (y > columnHeight - 1)
-							continue;
-					}
-					else if (y >= columnHeight)
-					{
-						// Phase 2: open sky above the column's own terrain. The
-						// value does not change, so nothing is recomputed here.
-						if (light > 0 && section != nullptr && section->getExtSkylightValue(x, y & 15, z) != light)
-						{
-							section->setExtSkylightValue(x, y & 15, z, light);
-							wroteLayer = true;
-#if !PLATFORM_BATCH_INITIAL_SKYLIGHT_RENDER_UPDATES
-							worldObj->markBlockAsNeedsUpdate(JavaArithmetic::intAdd(JavaArithmetic::intShl(xPosition, 4), x), y, JavaArithmetic::intAdd(JavaArithmetic::intShl(zPosition, 4), z));
-#endif
-						}
-						continue;
-					}
-
-					// Phase 3: below the column's terrain, attenuate per block.
-					if (light <= 0)
-						continue;
-					light -= getBlockLightOpacity(x, y, z);
+					light = 15 - layerOpacity(x, z);
 					if (light < 0)
 						light = 0;
 					columnLight[columnIndex] = (byte_t)light;
-					if (light <= 0)
-						--liveColumns;
+					if (light > 0)
+						++liveColumns;
+					// Only a value that changes dirties the section (an unchanged one
+					// re-marked it and its neighbours for a rebuild that drew the same).
+					if (light > 0 && section != nullptr && section->getExtSkylightValue(x, scanTop & 15, z) != light)
+					{
+						section->setExtSkylightValue(x, scanTop & 15, z, light);
+						wroteLayer = true;
+#if !PLATFORM_BATCH_INITIAL_SKYLIGHT_RENDER_UPDATES
+						worldObj->markBlockAsNeedsUpdate(JavaArithmetic::intAdd(JavaArithmetic::intShl(xPosition, 4), x), scanTop, JavaArithmetic::intAdd(JavaArithmetic::intShl(zPosition, 4), z));
+#endif
+					}
+					// A column whose top block is opaque puts heightMap at
+					// scanTop + 1, and the original ran its attenuating pass
+					// over scanTop as well. Fall through to phase 3 for it.
+					if (y > columnHeight - 1)
+						return;
+				}
+				else if (y >= columnHeight)
+				{
+					// Phase 2: open sky above the column's own terrain. The
+					// value does not change, so nothing is recomputed here.
 					if (light > 0 && section != nullptr && section->getExtSkylightValue(x, y & 15, z) != light)
 					{
 						section->setExtSkylightValue(x, y & 15, z, light);
@@ -813,7 +838,194 @@ PLATFORM_NTR_ARM_CODE void Chunk::generateSkylightMap(const std::uint32_t *colum
 						worldObj->markBlockAsNeedsUpdate(JavaArithmetic::intAdd(JavaArithmetic::intShl(xPosition, 4), x), y, JavaArithmetic::intAdd(JavaArithmetic::intShl(zPosition, 4), z));
 #endif
 					}
+					return;
 				}
+
+				// Phase 3: below the column's terrain, attenuate per block.
+				if (light <= 0)
+					return;
+				light -= layerOpacity(x, z);
+				if (light < 0)
+					light = 0;
+				columnLight[columnIndex] = (byte_t)light;
+				if (light <= 0)
+					--liveColumns;
+				if (light > 0 && section != nullptr && section->getExtSkylightValue(x, y & 15, z) != light)
+				{
+					section->setExtSkylightValue(x, y & 15, z, light);
+					wroteLayer = true;
+#if !PLATFORM_BATCH_INITIAL_SKYLIGHT_RENDER_UPDATES
+					worldObj->markBlockAsNeedsUpdate(JavaArithmetic::intAdd(JavaArithmetic::intShl(xPosition, 4), x), y, JavaArithmetic::intAdd(JavaArithmetic::intShl(zPosition, 4), z));
+#endif
+				}
+			};
+			if (y == scanTop)
+			{
+				for (int_t columnIndex = 0; columnIndex < 256; ++columnIndex)
+				{
+					if (!skylightColumnSelected(columnMask, columnIndex))
+						continue;
+					skyColumn(columnIndex);
+					if (columnLight[columnIndex] > 0)
+						liveList[liveCount++] = static_cast<std::uint8_t>(columnIndex);
+				}
+			}
+			else
+			{
+#if PLATFORM_BATCH_INITIAL_SKYLIGHT_RENDER_UPDATES
+				// Phase 2 (open sky above the column's own terrain) only
+				// writes the column's unchanging light: on a section whose
+				// skylight bytes exist, all such cells of the layer go in as
+				// masked words, the same values, the section's write count
+				// raised once per nibble that changes (as the per-cell sets
+				// did). The phase 3 cells take the per-cell path.
+				bool layerWords = false;
+				if (section != nullptr)
+				{
+					const NibbleArray &skyView = section->skylightNibbles();
+					layerWords = !skyView.data.empty() && skyView.data.size() == 2048u;
+				}
+				SkyWord phase2ValueWords[32];
+				SkyWord phase2MaskWords[32];
+				bool phase2Any = false;
+				if (layerWords)
+				{
+					for (int_t w = 0; w < 32; ++w)
+						phase2ValueWords[w] = phase2MaskWords[w] = 0u;
+				}
+#endif
+#if PLATFORM_BATCH_INITIAL_SKYLIGHT_RENDER_UPDATES && defined(DSI_NTR_BUILD)
+				// The live columns still in open sky (y >= their height) keep
+				// their light from layer to layer: their nibbles are kept as
+				// words (p2Value/p2Mask), and each leaves them, for the per-cell
+				// list (p3List), on the first layer below its height -- the
+				// columns sorted by height, highest first. Per layer only the
+				// columns under their terrain are visited one by one.
+				if (!mixedReady)
+				{
+					mixedReady = true;
+					for (int_t w = 0; w < 32; ++w)
+						p2ValueWords[w] = p2MaskWords[w] = 0u;
+					// Counting sort of the open-sky columns by height, descending.
+					std::uint16_t byHeight[130] = {};
+					for (int_t i = 0; i < liveCount; ++i)
+					{
+						const int_t columnIndex = liveList[i];
+						if (y >= heightMap[columnIndex])
+							++byHeight[heightMap[columnIndex]];
+						else
+							p3List[p3Count++] = static_cast<std::uint8_t>(columnIndex);
+					}
+					std::uint16_t start[130];
+					std::uint16_t at = 0;
+					for (int_t h = 129; h >= 0; --h)
+					{
+						start[h] = at;
+						at = static_cast<std::uint16_t>(at + byHeight[h]);
+					}
+					for (int_t i = 0; i < liveCount; ++i)
+					{
+						const int_t columnIndex = liveList[i];
+						if (y < heightMap[columnIndex])
+							continue;
+						p2Order[start[heightMap[columnIndex]]++] = static_cast<std::uint8_t>(columnIndex);
+						const int_t shift = (columnIndex & 1) << 2;
+						p2Value[columnIndex >> 1] |= static_cast<std::uint8_t>(columnLight[columnIndex] << shift);
+						p2Mask[columnIndex >> 1] |= static_cast<std::uint8_t>(0xF << shift);
+					}
+					p2Count = at;
+					p2Next = 0;
+				}
+				// Columns whose terrain starts at this layer go per cell.
+				while (p2Next < p2Count && heightMap[p2Order[p2Next]] > y)
+				{
+					const int_t columnIndex = p2Order[p2Next++];
+					const int_t shift = (columnIndex & 1) << 2;
+					p2Value[columnIndex >> 1] &= static_cast<std::uint8_t>(~(0xF << shift));
+					p2Mask[columnIndex >> 1] &= static_cast<std::uint8_t>(~(0xF << shift));
+					p3List[p3Count++] = static_cast<std::uint8_t>(columnIndex);
+				}
+				{
+					int_t kept = 0;
+					for (int_t i = 0; i < p3Count; ++i)
+					{
+						const int_t columnIndex = p3List[i];
+						skyColumn(columnIndex);
+						if (columnLight[columnIndex] > 0)
+							p3List[kept++] = static_cast<std::uint8_t>(columnIndex);
+					}
+					p3Count = kept;
+				}
+				if (p2Next < p2Count)
+				{
+					if (layerWords)
+					{
+						for (int_t w = 0; w < 32; ++w)
+						{
+							phase2ValueWords[w] = p2ValueWords[w];
+							phase2MaskWords[w] = p2MaskWords[w];
+						}
+						phase2Any = true;
+					}
+					else
+					{
+						for (int_t i = p2Next; i < p2Count; ++i)
+							skyColumn(p2Order[i]);
+					}
+				}
+#else
+				int_t kept = 0;
+				for (int_t i = 0; i < liveCount; ++i)
+				{
+					const int_t columnIndex = liveList[i];
+#if PLATFORM_BATCH_INITIAL_SKYLIGHT_RENDER_UPDATES
+					if (layerWords && y >= heightMap[columnIndex])
+					{
+						// Live columns have light > 0; phase 2 leaves it as is.
+						std::uint8_t *const phase2Value = reinterpret_cast<std::uint8_t *>(phase2ValueWords);
+						std::uint8_t *const phase2Mask = reinterpret_cast<std::uint8_t *>(phase2MaskWords);
+						const int_t shift = (columnIndex & 1) << 2;
+						phase2Value[columnIndex >> 1] |= static_cast<std::uint8_t>(columnLight[columnIndex] << shift);
+						phase2Mask[columnIndex >> 1] |= static_cast<std::uint8_t>(0xF << shift);
+						phase2Any = true;
+						liveList[kept++] = static_cast<std::uint8_t>(columnIndex);
+						continue;
+					}
+#endif
+					skyColumn(columnIndex);
+					if (columnLight[columnIndex] > 0)
+						liveList[kept++] = static_cast<std::uint8_t>(columnIndex);
+				}
+				liveCount = kept;
+#endif
+#if PLATFORM_BATCH_INITIAL_SKYLIGHT_RENDER_UPDATES
+				if (phase2Any)
+				{
+					// section->skylightNibbles() is the same array; written in
+					// place without getSkylightArray()'s bulk-write bump.
+					SkyWord *layer = reinterpret_cast<SkyWord *>(const_cast<byte_t *>(
+						section->skylightNibbles().data.data()) + ((y & 15) << 7));
+					std::uint32_t changedNibbles = 0;
+					for (int_t w = 0; w < 32; ++w)
+					{
+						const SkyWord before = layer[w];
+						const SkyWord after = (before & ~phase2MaskWords[w]) | phase2ValueWords[w];
+						SkyWord diff = before ^ after;
+						if (diff == 0u)
+							continue;
+						layer[w] = after;
+						diff |= diff >> 1;
+						diff |= diff >> 2;
+						diff &= 0x11111111u;
+						changedNibbles += static_cast<std::uint32_t>(__builtin_popcount(diff));
+					}
+					if (changedNibbles != 0u)
+					{
+						section->dsiWriteSerial += changedNibbles;
+						wroteLayer = true;
+					}
+				}
+#endif
 			}
 
 #if PLATFORM_BATCH_INITIAL_SKYLIGHT_RENDER_UPDATES
@@ -1146,6 +1358,7 @@ int_t Chunk::getBlockMetadata(int_t i, int_t j, int_t k)
 
 // Bumped by every block id or metadata write through a chunk (see Chunk.h).
 unsigned g_dsiChunkWriteSerial = 1;
+unsigned g_chunkSectionLayoutSerial = 1;
 
 bool Chunk::setBlockID(int_t i, int_t j, int_t k, int_t l)
 {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 #include "EntityLiving.h"
 
@@ -14,9 +15,24 @@ void EntityBodyHelper::updateRenderAngles()
 {
 	if (entity == nullptr)
 		return;
+#if PLATFORM_DSI
+	// A mob that has not moved since the last tick (most of an idle herd)
+	// has dx = dz = 0 exactly: the four soft-float double operations of the
+	// test below can only answer false for it.
+	typedef std::uint32_t __attribute__((may_alias)) Word;
+	const Word *px = reinterpret_cast<const Word *>(&entity->posX);
+	const Word *ppx = reinterpret_cast<const Word *>(&entity->prevPosX);
+	const Word *pz = reinterpret_cast<const Word *>(&entity->posZ);
+	const Word *ppz = reinterpret_cast<const Word *>(&entity->prevPosZ);
+	const bool dsiStill = ((px[0] ^ ppx[0]) | (px[1] ^ ppx[1]) | (pz[0] ^ ppz[0]) | (pz[1] ^ ppz[1])) == 0u;
+	if (!dsiStill &&
+		(entity->posX - entity->prevPosX) * (entity->posX - entity->prevPosX) +
+		(entity->posZ - entity->prevPosZ) * (entity->posZ - entity->prevPosZ) > static_cast<double>(2.5000003e-7f))
+#else
 	double dx = entity->posX - entity->prevPosX;
 	double dz = entity->posZ - entity->prevPosZ;
 	if (dx * dx + dz * dz > static_cast<double>(2.5000003e-7f))
+#endif
 	{
 		entity->renderYawOffset = entity->rotationYaw;
 		entity->rotationYawHead = computeAngleWithBound(entity->renderYawOffset, entity->rotationYawHead, 75.0f);

@@ -2,6 +2,8 @@
 #include "NoiseBuffer.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <array>
 #include <memory>
 #include <vector>
 
@@ -112,26 +114,74 @@ private:
 	// simplified ones keep neither the 41 KB of tables nor the draws.
 	struct JavaNoise
 	{
-		explicit JavaNoise(Random &random)
-			: low(random, 16), high(random, 16), selector(random, 8), stone(random, 4),
-			  scale(random, 10), depth(random, 16), mobSpawner(random, 8)
+		explicit JavaNoise(Random &random, bool beta = false)
+			: low(random, 16), high(random, 16), selector(random, 8),
+#if defined(DSI_BETA_TERRAIN)
+			  // Beta 1.7.3 draws its sand/gravel noise here, before the stone one.
+			  sand(beta ? new NoiseGeneratorOctaves(random, 4) : nullptr),
+#endif
+			  stone(random, 4), scale(random, 10), depth(random, 16)
 		{
+#if defined(DSI_BETA_TERRAIN)
+			// Beta reads mobSpawnerNoise (the tree count): kept there.
+			if (beta)
+			{
+				mobSpawner.reset(new NoiseGeneratorOctaves(random, 8));
+				return;
+			}
+#else
+			(void)beta;
+#endif
+			// Java's mobSpawnerNoise: drawn here like Java does (same random
+			// state afterwards), but never read -- not kept (~4.5 KB).
+			NoiseGeneratorOctaves unusedMobSpawner(random, 8);
+			(void)unusedMobSpawner;
 		}
 		NoiseGeneratorOctaves low;
 		NoiseGeneratorOctaves high;
 		NoiseGeneratorOctaves selector;
+#if defined(DSI_BETA_TERRAIN)
+		std::unique_ptr<NoiseGeneratorOctaves> sand;
+#endif
 		NoiseGeneratorOctaves stone;
 		NoiseGeneratorOctaves scale;
 		NoiseGeneratorOctaves depth;
-		NoiseGeneratorOctaves mobSpawner;
+#if defined(DSI_BETA_TERRAIN)
+		std::unique_ptr<NoiseGeneratorOctaves> mobSpawner;
+#endif
 	};
 	void javaPrepareTerrain(int_t chunkX, int_t chunkZ);
 	void javaPrepareDepth(int_t chunkX, int_t chunkZ);
 	bool javaDensityStep(int_t chunkX, int_t chunkZ, int_t &cursor);
 	void javaShapeDensity();
+	// javaShapeDensity()'s per-neighbour biome terms, per biome id (built on
+	// first use, after javaBiomeWeights).
+	struct JavaBiomeTerms { float weight, maxTimesWeight, minTimesWeight; };
+	std::array<std::unique_ptr<JavaBiomeTerms[]>, 256> javaBiomeTerms;
+	const JavaBiomeTerms &javaBiomeTermsFor(BiomeGenBase *biome, int_t offset, bool halved);
 	void javaFillCells(byte_t *blocks, int_t firstCellX, int_t endCellX);
 	void javaGenerateTerrain(int_t chunkX, int_t chunkZ, byte_t *blocks);
 	void javaStoneNoise(int_t chunkX, int_t chunkZ);
+#if defined(DSI_BETA_TERRAIN)
+	// Beta 1.7.3 terrain (WorldGenProfile::kBeta; ChunkProviderGenerateBeta.cpp):
+	// the Java pipeline above with Beta's climate-driven shaping, sea level 64,
+	// Beta's surface pass and populate.
+	bool useBetaTerrain = false;
+	void betaPrepareTerrain(int_t chunkX, int_t chunkZ, byte_t biomeIds[256]);
+	void betaPrepareDepth(int_t chunkX, int_t chunkZ);
+	void betaShapeDensity();
+	void betaFreezeSea(byte_t *blocks);
+	void betaSurfaceNoise(int_t chunkX, int_t chunkZ);
+	void betaReplaceBlocks(byte_t *blocks);
+	void betaGenerateTerrain(int_t chunkX, int_t chunkZ, byte_t *blocks, byte_t biomeIds[256]);
+	// The chunk's climate, [x * 16 + z] (Beta's layout).
+	float betaTemperature[256] = {};
+	float betaHumidity[256] = {};
+	std::uint8_t betaBiome[256] = {};
+	TerrainNoiseBuffer betaScale;
+	TerrainNoiseBuffer betaSandNoise;
+	TerrainNoiseBuffer betaGravelNoise;
+#endif
 #endif
 	void seedChunkGeneration(int_t chunkX, int_t chunkZ);
 	void generateBaseTerrain(int_t chunkX, int_t chunkZ, byte_t *blocks, byte_t biomeIds[256]);
@@ -211,11 +261,10 @@ private:
 #if PLATFORM_RUNTIME_JAVA_TERRAIN
 	std::unique_ptr<JavaNoise> javaNoise;
 	std::unique_ptr<DsiDensityField> javaDensity;
-	TerrainNoiseBuffer javaSelector;
-	TerrainNoiseBuffer javaLow;
-	TerrainNoiseBuffer javaHigh;
 	TerrainNoiseBuffer javaDepth;   // Java's noise6, the 2D height offset
-	TerrainNoiseBuffer javaField;   // the shaped 5x17x5 density (Java's noiseArray)
+	// The shaped 5x17x5 density (Java's noiseArray) in Q16, what
+	// javaFillCells() interpolates (javaShapeDensity()/betaShapeDensity()).
+	std::int32_t javaFieldQ16[5 * 5 * 17] = {};
 	std::vector<float> javaBiomeWeights;
 #endif
 	std::unique_ptr<WorldChunkManager> isolatedWorldChunkManager;
@@ -250,6 +299,11 @@ private:
 	// The blended biome shape at the 5x5 lattice points of the chunk being
 	// generated: written by heightmapPrepareBlend(), read by heightmapColumns().
 	LiteTerrain::BiomeShape liteLatticeShape[5][5];
+#if PLATFORM_DSI
+	// liteLatticeShape in 16.16 (baseHeight, heightVariation), converted once
+	// per chunk by heightmapPrepareBlend() for heightmapColumns().
+	std::int32_t liteLatticeQ16[5][5][2] = {};
+#endif
 #endif
 
 	TerrainNoiseBuffer field_4185_d;
@@ -322,7 +376,7 @@ private:
 	};
 
 	GenerationTask generationTask;
-#if defined(DSI_NTR_BUILD) && PLATFORM_INCREMENTAL_CHUNK_GENERATION
+#if PLATFORM_DSI && PLATFORM_INCREMENTAL_CHUNK_GENERATION
 	void ntrSyncScratch(byte_t *&blocks, byte_t *&metadata);
 	void ntrReleaseSyncScratch();
 #endif
@@ -362,7 +416,16 @@ private:
 		PopulateStage stage = PopulateStage::Structures;
 		int_t index = 0;
 		long long totalNs = 0;
+#if defined(DSI_BETA_TERRAIN)
+		int_t betaStage = 0;
+		int_t betaCount = 0;
+		std::uint8_t betaBiome = 0;
+#endif
 	};
+
+#if defined(DSI_BETA_TERRAIN)
+	bool advanceBetaPopulateTask();
+#endif
 
 	void beginPopulateTask(int_t i, int_t j);
 	bool advancePopulateTask();

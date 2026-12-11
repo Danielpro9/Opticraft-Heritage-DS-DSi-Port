@@ -532,6 +532,8 @@ DSI_ARM_MODE_CPP := ../java/Random.cpp \
 # mushrooms, clay, vines...): ARM too -- their float and 64-bit seed math
 # was the Thumb part of a Java chunk.
 DSI_ARM_MODE_CPP += ../net/minecraft/src/ChunkProviderGenerateJava.cpp \
+		   ../net/minecraft/src/ChunkProviderGenerateBeta.cpp \
+		   minecraft/BetaClimate.cpp \
 		   ../net/minecraft/src/MapGenRavine.cpp \
 		   ../net/minecraft/src/MapGenMineshaft.cpp \
 		   ../net/minecraft/src/MapGenStronghold.cpp \

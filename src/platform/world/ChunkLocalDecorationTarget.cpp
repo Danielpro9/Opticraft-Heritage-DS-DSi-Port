@@ -17,6 +17,31 @@ void ChunkLocalDecorationTarget::bind(int_t chunkX, int_t chunkZ, byte_t *blockI
     structureBounds = reservedStructureBounds;
     structureAvoidanceEnabled = false;
     cachedHighestY = -2;
+    // Decoration starts from all-zero metadata. The buffer bound last time
+    // (the generator reuses one) only needs the columns that were written
+    // non-zero cleared again, not all 32 KB: almost every column stays 0.
+    if (blockMetadata != nullptr)
+    {
+        if (blockMetadata == metadataTracked)
+        {
+            for (int_t word = 0; word < 8; ++word)
+            {
+                std::uint32_t bits = metadataColumnBits[word];
+                while (bits != 0u)
+                {
+                    const int_t column = (word << 5) | __builtin_ctz(bits);
+                    bits &= bits - 1u;
+                    std::memset(blockMetadata + (static_cast<std::size_t>(column) << 7), 0, BUFFER_HEIGHT);
+                }
+            }
+        }
+        else
+        {
+            std::memset(blockMetadata, 0, BLOCK_COUNT);
+        }
+        std::memset(metadataColumnBits, 0, sizeof(metadataColumnBits));
+    }
+    metadataTracked = blockMetadata;
 }
 
 void ChunkLocalDecorationTarget::reset()
@@ -126,6 +151,15 @@ bool ChunkLocalDecorationTarget::setBlock(int_t x, int_t y, int_t z, int_t block
     const std::size_t at = index(static_cast<int_t>(lx), y, static_cast<int_t>(lz));
     blocks[at] = static_cast<byte_t>(blockId);
     metadata[at] = static_cast<byte_t>(blockMetadata & 0xf);
+    // highestNonAirY() stays the highest block of the buffer (trees grow
+    // above the terrain it was worked out from).
+    if (blockId != 0 && cachedHighestY != -2 && y > cachedHighestY)
+        cachedHighestY = y;
+    if ((blockMetadata & 0xf) != 0)
+    {
+        const std::uint32_t column = lx << 4 | lz;
+        metadataColumnBits[column >> 5] |= 1u << (column & 31u);
+    }
     return true;
 }
 

@@ -1,3 +1,4 @@
+#include <cstdint>
 #include "MapGenRavine.h"
 
 #include "BiomeGenBase.h"
@@ -126,12 +127,22 @@ MapGenRavine::RavineStepResult MapGenRavine::carveRavineStep(int_t chunkX, int_t
         // once a step instead of once per cell or column (a soft-float divide
         // each; ravine steps of 70-163 ms in log 9025c4b6). Same operations,
         // same results.
-        RavineReal verticalTerm[128];
-        for (int_t localY = minY; localY < maxY; ++localY)
+        // Worked out on first use per row (the rows of a step that hold
+        // stone, dirt or grass in a column within reach): the same expression.
+        RavineReal verticalTermValue[128];
+        std::uint32_t verticalTermReady[4] = {0u, 0u, 0u, 0u};
+        auto verticalTermAt = [&](int_t localY) -> RavineReal
         {
-            const RavineReal normalizedY = (ravineReal(localY) + ravineReal(0.5) - y) / verticalRadius;
-            verticalTerm[localY] = normalizedY * normalizedY / ravineReal(6.0);
-        }
+            const std::uint32_t bit = 1u << (localY & 31);
+            std::uint32_t &ready = verticalTermReady[localY >> 5];
+            if ((ready & bit) == 0u)
+            {
+                const RavineReal normalizedY = (ravineReal(localY) + ravineReal(0.5) - y) / verticalRadius;
+                verticalTermValue[localY] = normalizedY * normalizedY / ravineReal(6.0);
+                ready |= bit;
+            }
+            return verticalTermValue[localY];
+        };
         RavineReal zSquared[16];
         for (int_t localZ = minZ; localZ < maxZ; ++localZ)
         {
@@ -155,16 +166,19 @@ MapGenRavine::RavineStepResult MapGenRavine::carveRavineStep(int_t chunkX, int_t
 
                 for (int_t localY = maxY - 1; localY >= minY; --localY)
                 {
-                    if (ravineBelowOne(horizontalDistanceSquared * ravineReal(shape[localY]) +
-                        verticalTerm[localY]))
+                    // Only stone, dirt and grass are touched (grass also marks
+                    // removedGrass): any other block skips the soft-float cell
+                    // test, whose answer would change nothing there.
+                    const byte_t block = blocks[index];
+                    if ((block == static_cast<byte_t>(Block::stone->blockID) ||
+                         block == static_cast<byte_t>(Block::dirt->blockID) ||
+                         block == static_cast<byte_t>(Block::grass->blockID)) &&
+                        ravineBelowOne(horizontalDistanceSquared * ravineReal(shape[localY]) +
+                        verticalTermAt(localY)))
                     {
-                        const byte_t block = blocks[index];
                         if (block == static_cast<byte_t>(Block::grass->blockID))
                             removedGrass = true;
 
-                        if (block == static_cast<byte_t>(Block::stone->blockID) ||
-                            block == static_cast<byte_t>(Block::dirt->blockID) ||
-                            block == static_cast<byte_t>(Block::grass->blockID))
                         {
                             if (localY < 10)
                                 blocks[index] = static_cast<byte_t>(Block::lavaMoving->blockID);
@@ -442,12 +456,22 @@ void MapGenRavine::generateRavine(long_t seed, int_t chunkX, int_t chunkZ, byte_
         // once a step instead of once per cell or column (a soft-float divide
         // each; ravine steps of 70-163 ms in log 9025c4b6). Same operations,
         // same results.
-        RavineReal verticalTerm[128];
-        for (int_t localY = minY; localY < maxY; ++localY)
+        // Worked out on first use per row (the rows of a step that hold
+        // stone, dirt or grass in a column within reach): the same expression.
+        RavineReal verticalTermValue[128];
+        std::uint32_t verticalTermReady[4] = {0u, 0u, 0u, 0u};
+        auto verticalTermAt = [&](int_t localY) -> RavineReal
         {
-            const RavineReal normalizedY = (ravineReal(localY) + ravineReal(0.5) - y) / verticalRadius;
-            verticalTerm[localY] = normalizedY * normalizedY / ravineReal(6.0);
-        }
+            const std::uint32_t bit = 1u << (localY & 31);
+            std::uint32_t &ready = verticalTermReady[localY >> 5];
+            if ((ready & bit) == 0u)
+            {
+                const RavineReal normalizedY = (ravineReal(localY) + ravineReal(0.5) - y) / verticalRadius;
+                verticalTermValue[localY] = normalizedY * normalizedY / ravineReal(6.0);
+                ready |= bit;
+            }
+            return verticalTermValue[localY];
+        };
         RavineReal zSquared[16];
         for (int_t localZ = minZ; localZ < maxZ; ++localZ)
         {
@@ -471,16 +495,17 @@ void MapGenRavine::generateRavine(long_t seed, int_t chunkX, int_t chunkZ, byte_
 
                 for (int_t localY = maxY - 1; localY >= minY; --localY)
                 {
-                    if (horizontalDistanceSquared * ravineReal(ravineShape[localY]) +
-                        verticalTerm[localY] < ravineReal(1.0))
+                    // As in carveRavineStep(): only stone, dirt and grass get the test.
+                    const byte_t block = blocks[index];
+                    if ((block == static_cast<byte_t>(Block::stone->blockID) ||
+                         block == static_cast<byte_t>(Block::dirt->blockID) ||
+                         block == static_cast<byte_t>(Block::grass->blockID)) &&
+                        horizontalDistanceSquared * ravineReal(ravineShape[localY]) +
+                        verticalTermAt(localY) < ravineReal(1.0))
                     {
-                        const byte_t block = blocks[index];
                         if (block == static_cast<byte_t>(Block::grass->blockID))
                             removedGrass = true;
 
-                        if (block == static_cast<byte_t>(Block::stone->blockID) ||
-                            block == static_cast<byte_t>(Block::dirt->blockID) ||
-                            block == static_cast<byte_t>(Block::grass->blockID))
                         {
                             if (localY < 10)
                                 blocks[index] = static_cast<byte_t>(Block::lavaMoving->blockID);

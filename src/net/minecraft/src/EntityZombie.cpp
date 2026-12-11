@@ -43,6 +43,10 @@ void EntityZombie::onLivingUpdate()
 	if (worldObj->isDaytime() && !worldObj->multiplayerWorld)
 	{
 		float f = getEntityBrightness(1.0f);
+#if PLATFORM_DSI
+		dsiBrightnessNow = f;
+		dsiBrightnessNowValid = true;
+#endif
 		if (f > 0.5f && worldObj->canBlockSeeTheSky(MathHelper::floor_double(posX), MathHelper::floor_double(posY), MathHelper::floor_double(posZ)) && rand.nextFloat() * 30.0f < (f - 0.4f) * 2.0f)
 		{
 			setFire(8);

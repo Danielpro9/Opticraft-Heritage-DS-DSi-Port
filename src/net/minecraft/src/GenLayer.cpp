@@ -62,12 +62,16 @@ void GenLayer::computeChunkSeed()
     // mixSeed(worldGenSeed, x) == mixSeed(worldGenSeed, 0) + x: its products
     // depend on the layer's seed only, so they are taken once per world.
     chunkSeed = JavaArithmetic::longAdd(chunkSeedBase, x);
-    chunkSeed = mixSeed(chunkSeed, z);
-    chunkSeed = mixSeed(chunkSeed, x);
-    chunkSeed = mixSeed(chunkSeed, z);
+    chunkSeed = mixSeedInline(chunkSeed, z);
+    chunkSeed = mixSeedInline(chunkSeed, x);
+    chunkSeed = mixSeedInline(chunkSeed, z);
 }
 
+#if defined(DSI_PLATFORM) && !defined(DSI_NTR_BUILD)
+int_t GenLayer::nextIntSlow(int_t bound)
+#else
 int_t GenLayer::nextInt(int_t bound)
+#endif
 {
     if (seedPending)
         computeChunkSeed();

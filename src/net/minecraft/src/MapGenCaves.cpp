@@ -879,15 +879,15 @@ bool MapGenCaves::walkCaveSegmentFixed(long_t seed, std::int32_t x, std::int32_t
         {
             // (nextFloat() - nextFloat()) * nextFloat() * 2, then * 4: the
             // three 24-bit draws, in Java's order, as one integer product.
-            const std::int32_t a = nodeRandom.next(24);
-            const std::int32_t b = nodeRandom.next(24);
-            const std::int64_t c = nodeRandom.next(24);
+            const std::int32_t a = nodeRandom.nextInline(24);
+            const std::int32_t b = nodeRandom.nextInline(24);
+            const std::int64_t c = nodeRandom.nextInline(24);
             pitchVelocity += static_cast<std::int32_t>((static_cast<std::int64_t>(a - b) * c) >> 31);
         }
         {
-            const std::int32_t a = nodeRandom.next(24);
-            const std::int32_t b = nodeRandom.next(24);
-            const std::int64_t c = nodeRandom.next(24);
+            const std::int32_t a = nodeRandom.nextInline(24);
+            const std::int32_t b = nodeRandom.nextInline(24);
+            const std::int64_t c = nodeRandom.nextInline(24);
             yawVelocity += static_cast<std::int32_t>((static_cast<std::int64_t>(a - b) * c) >> 30);
         }
 
@@ -907,7 +907,8 @@ bool MapGenCaves::walkCaveSegmentFixed(long_t seed, std::int32_t x, std::int32_t
             return true;
         }
 
-        if (!isLargeNode && nodeRandom.nextInt(4) == 0)
+        // nextInt(4): a power of two, (4 * next(31)) >> 31 = next(31) >> 29.
+        if (!isLargeNode && (nodeRandom.nextInline(31) >> 29) == 0)
             continue;
 
         // 1.5 + sin(step * pi / endStep) * width; pi is index 32768.

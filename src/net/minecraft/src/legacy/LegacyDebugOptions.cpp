@@ -4,6 +4,7 @@
 #include "LegacyOptionCheckbox.h"
 #include "LegacyOptionLabel.h"
 #include "LegacyMenuHints.h"
+#include "LegacyUnlock60Warning.h"
 #include "net/minecraft/src/Entity.h"
 #include "net/minecraft/src/EntityDragon.h"
 #include "net/minecraft/src/EntityPlayerSP.h"
@@ -88,9 +89,11 @@ void LegacyDebugOptions::initGui()
 #if PLATFORM_DSI
     // Row 2 is the "Debug Cheats" label on the other platforms; the nine-row
     // panel does not fit the DSi's small screen, so the label gives way.
-    // Unlock 60 FPS moved to Options > Video (LegacyVideoOptions), behind a
-    // notice; row 2 stays empty here.
-    unlock60Checkbox = nullptr;
+    // Unlock 60 FPS: here and in Options > Video (LegacyVideoOptions), one
+    // setting behind both -- turning it on from either shows the notice
+    // (LegacyUnlock60Warning) first. A Java 1.2.5 world stays at 30 FPS.
+    unlock60Checkbox = new LegacyOptionCheckbox(BUTTON_UNLOCK_60, x, legacyLayout.rowY(2), w, h,
+        "Unlock 60 FPS", dsiFrameUnlock60Preference() && !dsiJavaTerrain());
 #endif
     setDayButton = new LegacyGuiButton(BUTTON_SET_DAY, x, legacyLayout.rowY(3), w, h, "Set Day");
     gameModeButton = new LegacyGuiButton(BUTTON_GAME_MODE, x, legacyLayout.rowY(4), w, h, "");
@@ -139,7 +142,7 @@ void LegacyDebugOptions::syncControls()
         keepInventoryCheckbox->setChecked(settings->debugKeepInventory);
 #if PLATFORM_DSI
     if (unlock60Checkbox != nullptr)
-        unlock60Checkbox->setChecked(dsiGetFrameUnlock60());
+        unlock60Checkbox->setChecked(dsiFrameUnlock60Preference() && !dsiJavaTerrain());
     if (unlock60Checkbox != nullptr)
         unlock60Checkbox->enabled = dsiJavaTerrain() == 0;
 #endif
@@ -234,9 +237,14 @@ void LegacyDebugOptions::actionPerformed(GuiButton *button)
     case BUTTON_UNLOCK_60:
         if (dsiJavaTerrain())
             return; // Java worlds stay at 30 FPS
-        dsiSetFrameUnlock60(!dsiFrameUnlock60Preference());
-        settings->saveOptions();
-        syncControls();
+        if (dsiFrameUnlock60Preference())
+        {
+            dsiSetFrameUnlock60(false); // off: no notice
+            settings->saveOptions();
+            syncControls();
+        }
+        else if (mc != nullptr)
+            mc->displayGuiScreen(new LegacyUnlock60Warning(this, settings, backgroundMode));
         return;
 #endif
     case BUTTON_SET_DAY:

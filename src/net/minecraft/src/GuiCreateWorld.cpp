@@ -149,6 +149,10 @@ void GuiCreateWorld::updateButtonText()
         const bool isEs = (tr != nullptr && tr->getCurrentLanguage().rfind("es_", 0) == 0);
         if (terrainGenerator == WorldGenProfile::kJava)
             terrainGeneratorButton->displayString = isEs ? "Terreno: Java 1.2.5 (Experimental)" : "Terrain: Java 1.2.5 (Experimental)";
+#if defined(DSI_BETA_TERRAIN)
+        else if (terrainGenerator == WorldGenProfile::kBeta)
+            terrainGeneratorButton->displayString = isEs ? "Terreno: Beta 1.7.3 (Experimental)" : "Terrain: Beta 1.7.3 (Experimental)";
+#endif
         else
             terrainGeneratorButton->displayString = isEs ? "Terreno: OptiCraft" : "Terrain: OptiCraft";
     }
@@ -288,8 +292,14 @@ void GuiCreateWorld::actionPerformed(GuiButton *button)
     }
     else if (button->id == 8)
     {
+#if defined(DSI_BETA_TERRAIN)
+        // OptiCraft -> Java 1.2.5 -> Beta 1.7.3 -> OptiCraft.
+        terrainGenerator = terrainGenerator == WorldGenProfile::kJava ? WorldGenProfile::kBeta
+            : (terrainGenerator == WorldGenProfile::kBeta ? WorldGenProfile::kSimplified : WorldGenProfile::kJava);
+#else
         terrainGenerator = terrainGenerator == WorldGenProfile::kJava
             ? WorldGenProfile::kSimplified : WorldGenProfile::kJava;
+#endif
         updateButtonText();
     }
     else if (button->id == 2)

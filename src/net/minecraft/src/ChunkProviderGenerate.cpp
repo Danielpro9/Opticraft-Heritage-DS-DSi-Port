@@ -81,7 +81,7 @@ ChunkProviderGenerate::ChunkProviderGenerate(World *world, long_t seed, bool map
 	, isolatedWorldChunkManager(isolatedBiomeSource && world != nullptr
 		? std::make_unique<WorldChunkManager>(world) : nullptr)
 	, mapFeaturesEnabled(platformMapFeaturesEnabled(mapFeaturesEnabledValue))
-#if defined(DSI_NTR_BUILD) && PLATFORM_INCREMENTAL_CHUNK_GENERATION
+#if PLATFORM_DSI && PLATFORM_INCREMENTAL_CHUNK_GENERATION
 	// Plain DS: no resident 64 KB of synchronous-path scratch; see ntrSyncScratch().
 	, blocksScratch()
 #if PLATFORM_CHUNK_LOCAL_DECORATION
@@ -98,9 +98,18 @@ ChunkProviderGenerate::ChunkProviderGenerate(World *world, long_t seed, bool map
 #if PLATFORM_RUNTIME_JAVA_TERRAIN
 	// Java's noise generators draw from rand right after its seeding, as in
 	// Java's constructor, before anything else could use it.
+#if defined(DSI_BETA_TERRAIN)
+	// Beta 1.7.3 worlds: strongholds only (as Java places them, when the
+	// world has structures on); no villages, mineshafts or ravines.
+	useBetaTerrain = WorldGenProfile::betaTerrain();
+#endif
 	if (useJavaTerrain)
 	{
+#if defined(DSI_BETA_TERRAIN)
+		javaNoise = std::make_unique<JavaNoise>(rand, useBetaTerrain);
+#else
 		javaNoise = std::make_unique<JavaNoise>(rand);
+#endif
 		javaDensity = std::make_unique<DsiDensityField>();
 		DsiDensityField::clearColumnCache();
 	}
@@ -126,8 +135,13 @@ ChunkProviderGenerate::ChunkProviderGenerate(World *world, long_t seed, bool map
 	// features also keeps their persistent structure maps out of the heap.
 	if (DSI_STRUCTURES_ON)
 	{
-		mineshaftGenerator = DSI_MINE_VILLAGE_ON ? new MapGenMineshaft() : nullptr;
-		villageGenerator = DSI_MINE_VILLAGE_ON ? new MapGenVillage(0) : nullptr;
+#if defined(DSI_BETA_TERRAIN)
+		const bool mineVillage = DSI_MINE_VILLAGE_ON && !useBetaTerrain;
+#else
+		const bool mineVillage = DSI_MINE_VILLAGE_ON;
+#endif
+		mineshaftGenerator = mineVillage ? new MapGenMineshaft() : nullptr;
+		villageGenerator = mineVillage ? new MapGenVillage(0) : nullptr;
 		strongholdGenerator = new MapGenStronghold();
 	}
 	else
@@ -368,7 +382,7 @@ void ChunkProviderGenerate::replaceBlocksForBiome(int_t chunkX, int_t chunkZ, by
 				{
 					rand.skipNextInt5(skippedBedrockDraws);
 					skippedBedrockDraws = 0;
-					bedrock = y <= rand.nextInt5();
+					bedrock = y <= rand.nextInt5Inline();
 				}
 				if (bedrock)
 #else
@@ -472,6 +486,14 @@ void ChunkProviderGenerate::generateBaseTerrainHeight(int_t chunkX, int_t chunkZ
 	std::fill(blocks, blocks + 32768, static_cast<byte_t>(0));
 #if PLATFORM_USE_HEIGHTMAP_TERRAIN
 #if PLATFORM_RUNTIME_JAVA_TERRAIN
+#if defined(DSI_BETA_TERRAIN)
+	if (useBetaTerrain)
+	{
+		byte_t unusedIds[256];
+		betaGenerateTerrain(chunkX, chunkZ, blocks, unusedIds);
+		return;
+	}
+#endif
 	if (useJavaTerrain)
 	{
 		javaGenerateTerrain(chunkX, chunkZ, blocks);
@@ -488,6 +510,19 @@ void ChunkProviderGenerate::generateBaseTerrainBiomeReplace(int_t chunkX, int_t 
 	byte_t biomeIds[256])
 {
 	WorldLoadTrace::step("biomes");
+#if defined(DSI_BETA_TERRAIN)
+	if (useBetaTerrain)
+	{
+		// betaGenerateTerrain() left the chunk's climate in the members.
+		for (int_t x = 0; x < 16; ++x)
+			for (int_t z = 0; z < 16; ++z)
+				biomeIds[z * 16 + x] = static_cast<byte_t>(BetaClimate::biomeId1_2_5(
+					static_cast<BetaClimate::Biome>(betaBiome[x * 16 + z])));
+		betaSurfaceNoise(chunkX, chunkZ);
+		betaReplaceBlocks(blocks);
+		return;
+	}
+#endif
 #if !PLATFORM_USE_HEIGHTMAP_TERRAIN || PLATFORM_RUNTIME_JAVA_TERRAIN
 	if (useJavaTerrain)
 		generationWorldChunkManager()->loadBlockGeneratorData(
@@ -526,6 +561,10 @@ void ChunkProviderGenerate::generateRavines(int_t chunkX, int_t chunkZ, byte_t *
 	// Simplified worlds on a build that skips ravines; Java worlds have them.
 	if ((PLATFORM_SKIP_RAVINE_GENERATION || PLATFORM_DSI) && !useJavaTerrain) // ravines off on DS and DSi (user request)
 		return;
+#if defined(DSI_BETA_TERRAIN)
+	if (useBetaTerrain) // Beta 1.7.3 has no ravines
+		return;
+#endif
 	WorldLoadTrace::step("ravines");
 	ravineGenerator->generate(this, worldObj, chunkX, chunkZ, blocks);
 #else
@@ -566,6 +605,10 @@ bool ChunkProviderGenerate::generateRavinesStep(int_t chunkX, int_t chunkZ, byte
 #if !PLATFORM_SKIP_RAVINE_GENERATION || defined(DSI_JAVA_RAVINES)
 	if ((PLATFORM_SKIP_RAVINE_GENERATION || PLATFORM_DSI) && !useJavaTerrain) // ravines off on DS and DSi (user request)
 		return true;
+#if defined(DSI_BETA_TERRAIN)
+	if (useBetaTerrain) // Beta 1.7.3 has no ravines
+		return true;
+#endif
 	WorldLoadTrace::step("ravines");
 #if PLATFORM_DSI
 	// About 3 ms a step, like the caves above: a ravine crossing the chunk
@@ -701,7 +744,7 @@ Chunk *ChunkProviderGenerate::finishAsyncChunkData(int_t chunkX, int_t chunkZ, s
 	byte_t *blocks = data.data();
 	const byte_t *biomeIds = data.data() + blockCount;
 	WorldGenProfile::GenerationScope generationScope;
-#if defined(DSI_NTR_BUILD) && PLATFORM_INCREMENTAL_CHUNK_GENERATION && PLATFORM_CHUNK_LOCAL_DECORATION
+#if PLATFORM_DSI && PLATFORM_INCREMENTAL_CHUNK_GENERATION && PLATFORM_CHUNK_LOCAL_DECORATION
 	if (metadataScratch.size() != 32768)
 		metadataScratch.assign(32768, 0);
 #endif
@@ -736,7 +779,7 @@ Chunk *ChunkProviderGenerate::finishAsyncChunkData(int_t chunkX, int_t chunkZ, s
 	return chunk;
 }
 
-#if defined(DSI_NTR_BUILD) && PLATFORM_INCREMENTAL_CHUNK_GENERATION
+#if PLATFORM_DSI && PLATFORM_INCREMENTAL_CHUNK_GENERATION
 // Plain DS: the synchronous paths (provideChunk(), finishAsyncChunkData()) borrow the
 // incremental task's 2 x 32 KB buffers when no task is running (the common case: world
 // load, spawn) and otherwise get their own for the call, released by ntrReleaseSyncScratch().
@@ -748,6 +791,12 @@ void ChunkProviderGenerate::ntrSyncScratch(byte_t *&blocks, byte_t *&metadata)
 		b.assign(32768, 0);
 	blocks = b.data();
 #if PLATFORM_CHUNK_LOCAL_DECORATION
+	// Java worlds decorate at populate, into the world: no metadata buffer.
+	if (useJavaTerrain)
+	{
+		metadata = nullptr;
+		return;
+	}
 	std::vector<byte_t> &m = generationTask.active ? metadataScratch : generationTask.metadata;
 	if (m.size() != 32768)
 		m.resize(32768);
@@ -779,7 +828,7 @@ Chunk *ChunkProviderGenerate::provideChunk(int_t chunkX, int_t chunkZ)
 	if (generationTask.active)
 		generationSharedStateClobbered = true;
 #endif
-#if defined(DSI_NTR_BUILD) && PLATFORM_INCREMENTAL_CHUNK_GENERATION
+#if PLATFORM_DSI && PLATFORM_INCREMENTAL_CHUNK_GENERATION
 	byte_t *scratchBlocks = nullptr;
 	byte_t *scratchMeta = nullptr;
 	ntrSyncScratch(scratchBlocks, scratchMeta);
@@ -805,7 +854,7 @@ Chunk *ChunkProviderGenerate::provideChunk(int_t chunkX, int_t chunkZ)
 		Chunk *javaChunk = buildGeneratedChunk(
 			chunkX, chunkZ, biomeIds, scratchBlocks, scratchSize);
 		finishGeneratedChunkLighting(javaChunk);
-#if defined(DSI_NTR_BUILD) && PLATFORM_INCREMENTAL_CHUNK_GENERATION
+#if PLATFORM_DSI && PLATFORM_INCREMENTAL_CHUNK_GENERATION
 		ntrReleaseSyncScratch();
 #endif
 		return javaChunk;
@@ -826,7 +875,7 @@ Chunk *ChunkProviderGenerate::provideChunk(int_t chunkX, int_t chunkZ)
 		chunkX, chunkZ, biomeIds, scratchBlocks, scratchSize);
 #endif
 	finishGeneratedChunkLighting(chunk);
-#if defined(DSI_NTR_BUILD) && PLATFORM_INCREMENTAL_CHUNK_GENERATION
+#if PLATFORM_DSI && PLATFORM_INCREMENTAL_CHUNK_GENERATION
 	ntrReleaseSyncScratch();
 #endif
 	return chunk;
@@ -844,7 +893,11 @@ bool ChunkProviderGenerate::beginGenerationTask(int_t chunkX, int_t chunkZ)
 	if (generationTask.blocks.size() != 32768)
 		generationTask.blocks.resize(32768);
 #if PLATFORM_CHUNK_LOCAL_DECORATION
-	if (generationTask.metadata.size() != 32768)
+	// Only chunk-local decoration writes metadata (Java worlds decorate at
+	// populate): 32 KB a Java world never touched.
+	if (useJavaTerrain)
+		std::vector<byte_t>().swap(generationTask.metadata);
+	else if (generationTask.metadata.size() != 32768)
 		generationTask.metadata.resize(32768);
 #endif
 	std::memset(generationTask.biomeIds, 0, sizeof(generationTask.biomeIds));
@@ -908,6 +961,11 @@ bool ChunkProviderGenerate::advanceGenerationTask()
 			seedChunkGeneration(generationTask.chunkX, generationTask.chunkZ);
 			WorldLoadTrace::step("terrain");
 			std::fill(blocks, blocks + 32768, static_cast<byte_t>(0));
+#if defined(DSI_BETA_TERRAIN)
+			if (useBetaTerrain)
+				betaPrepareTerrain(generationTask.chunkX, generationTask.chunkZ, generationTask.biomeIds);
+			else
+#endif
 			javaPrepareTerrain(generationTask.chunkX, generationTask.chunkZ);
 			generationTask.sourceCursor = 0;
 			generationTask.stage = GenerationStage::JavaDepth;
@@ -947,6 +1005,11 @@ bool ChunkProviderGenerate::advanceGenerationTask()
 #endif
 #if PLATFORM_RUNTIME_JAVA_TERRAIN
 	case GenerationStage::JavaDepth:
+#if defined(DSI_BETA_TERRAIN)
+		if (useBetaTerrain)
+			betaPrepareDepth(generationTask.chunkX, generationTask.chunkZ);
+		else
+#endif
 		javaPrepareDepth(generationTask.chunkX, generationTask.chunkZ);
 		generationTask.sourceCursor = 0;
 		generationTask.stage = GenerationStage::JavaDensity;
@@ -954,6 +1017,11 @@ bool ChunkProviderGenerate::advanceGenerationTask()
 	case GenerationStage::JavaDensity:
 		if (javaDensityStep(generationTask.chunkX, generationTask.chunkZ, generationTask.sourceCursor))
 		{
+#if defined(DSI_BETA_TERRAIN)
+			if (useBetaTerrain)
+				betaShapeDensity();
+			else
+#endif
 			javaShapeDensity();
 			generationTask.sourceCursor = 0;
 			generationTask.stage = GenerationStage::JavaFill;
@@ -969,6 +1037,15 @@ bool ChunkProviderGenerate::advanceGenerationTask()
 		{
 			generationTask.sourceCursor = 0;
 			generationTask.stage = GenerationStage::JavaBiomes;
+#if defined(DSI_BETA_TERRAIN)
+			if (useBetaTerrain)
+			{
+				// Beta: the sea's top layer freezes where it is cold; the
+				// biomes are the climate's, already worked out.
+				betaFreezeSea(blocks);
+				generationTask.stage = GenerationStage::BiomeReplace;
+			}
+#endif
 		}
 		break;
 	}
@@ -985,6 +1062,28 @@ bool ChunkProviderGenerate::advanceGenerationTask()
 	}
 #endif
 	case GenerationStage::BiomeReplace:
+#if defined(DSI_BETA_TERRAIN)
+		if (useBetaTerrain)
+		{
+			// Two steps: the three surface noises, then the columns.
+			if (generationTask.sourceCursor == 0)
+			{
+				WorldLoadTrace::step("biomes");
+				betaSurfaceNoise(generationTask.chunkX, generationTask.chunkZ);
+				generationTask.sourceCursor = 1;
+				break;
+			}
+			// The surface pass draws from rand right after the chunk seeding
+			// (Beta's order); nothing else drew from it in between, but a
+			// populate step can have: seeded again and the fill's draws
+			// (none) replayed, so it is the same stream.
+			seedChunkGeneration(generationTask.chunkX, generationTask.chunkZ);
+			betaReplaceBlocks(blocks);
+			generationTask.sourceCursor = 0;
+			generationTask.stage = GenerationStage::Caves;
+			break;
+		}
+#endif
 #if PLATFORM_DSI && PLATFORM_RUNTIME_JAVA_TERRAIN
 		if (useJavaTerrain)
 		{

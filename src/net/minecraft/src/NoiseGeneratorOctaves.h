@@ -54,6 +54,11 @@ public:
                               int_t octaveBegin, int_t octaveEnd, const std::uint64_t *mask) const;
     int_t octaveCount() const { return octaves; }
 #endif
+#if defined(DSI_BETA_TERRAIN)
+    // Beta 1.7.3's 2D octave sum (NoiseGeneratorOctaves.func_806_a): the sum
+    // of every octave's noise at (x / 2^i, z / 2^i), times 2^i.
+    float betaNoise2D(float x, float z) const;
+#endif
 
 private:
     std::vector<std::unique_ptr<NoiseGeneratorPerlin>> generatorCollection;

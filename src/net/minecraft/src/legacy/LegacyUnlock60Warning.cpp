@@ -69,12 +69,24 @@ void LegacyUnlock60Warning::drawScreen(int_t mouseX, int_t mouseY, float_t parti
     drawLegacyBackground(partialTick);
     const bool es = spanish();
     const char *title = "60 FPS (experimental)";
+#if defined(DSI_NTR_BUILD)
+    // The original DS cannot keep 60: unlocked it only goes past 30 now and
+    // then, and the terrain still loads more slowly.
+    const char *body = es
+        ? "Experimental. La DS original no llega a 60 FPS: con suerte pasa de 30 FPS por "
+          "momentos. Los chunks y el terreno cargan más lento que a 30 FPS, así que no lo "
+          "recomendamos. ¿Activarlo de todos modos?"
+        : "Experimental. The original DS can't reach 60 FPS: at best it goes past 30 FPS now "
+          "and then. Chunks and terrain load more slowly than at 30 FPS, so we don't "
+          "recommend it. Turn it on anyway?";
+#else
     const char *body = es
         ? "El modo 60 FPS es experimental y no es del todo estable. Puedes llegar a los 60 FPS, "
           "pero los chunks van a cargar bastante más lento que a 30 FPS, así que no lo recomendamos. "
           "¿Activarlo de todos modos?"
         : "60 FPS mode is experimental and not fully stable. You can reach 60 FPS, but chunks will "
           "load a lot more slowly than at 30 FPS, so we don't recommend it. Turn it on anyway?";
+#endif
     const int_t x = legacyLayout.contentX + 2;
     const int_t w = legacyLayout.contentWidth - 4;
     legacyDrawOptionText(fontRenderer, title, x,

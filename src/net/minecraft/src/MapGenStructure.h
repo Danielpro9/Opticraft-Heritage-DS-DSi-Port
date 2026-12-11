@@ -107,6 +107,11 @@ private:
 	std::array<std::uint32_t, NEGATIVE_SOURCE_CACHE_VALID_WORDS> negativeSourceCacheValid{};
 	std::array<std::uint8_t, NEGATIVE_SOURCE_CACHE_SET_COUNT> negativeSourceCacheNextWay{};
 
+	// The key sourceNeedsGeneration() last answered "needs generation" for
+	// (see generateChunk()).
+	ulong_t confirmedSourceKey = 0;
+	bool confirmedSourceValid = false;
+
 	// Depth of generateStructuresInChunk() calls in progress; guards trimStructureStarts().
 	int_t structureIterationDepth = 0;
 #if PLATFORM_DSI

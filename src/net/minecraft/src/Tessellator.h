@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstring>
 #include <map>
 #include <memory>
 #include <vector>
@@ -166,6 +167,26 @@ public:
 	{
 		return dsiTerrainFastEmit && isDrawing && drawMode == 7 && !hasNormals && hasColor && hasBrightness &&
 			!convertQuadsToTriangles;
+	}
+	// The translation now, in sixteenths (false when not a whole number of
+	// them): what addAxisAlignedFaceSixteenthsDsi() adds to its corners.
+	bool dsiSixteenthsOffsetNow(std::int32_t out[3])
+	{
+		// The bits of the float offsets as dsiRefreshSixteenthsOffset() keys
+		// them: equal (the usual case, once per section) needs no call.
+		const float offsets[3] = {(float)xOffset, (float)yOffset, (float)zOffset};
+		std::uint32_t bits[3];
+		std::memcpy(bits, offsets, sizeof(bits));
+		if (((bits[0] ^ dsiSixteenthsOffsetBits[0]) | (bits[1] ^ dsiSixteenthsOffsetBits[1]) |
+				(bits[2] ^ dsiSixteenthsOffsetBits[2])) != 0u)
+		{
+			if (!dsiRefreshSixteenthsOffset())
+				return false;
+		}
+		else if (!dsiSixteenthsOffsetExact)
+			return false;
+		out[0] = dsiSixteenthsOffset[0]; out[1] = dsiSixteenthsOffset[1]; out[2] = dsiSixteenthsOffset[2];
+		return true;
 	}
 	// addAxisAlignedFaceTiledDsi() on integer corners in sixteenths of a block
 	// (the greedy mesher's merged faces, seam overlap included): the same

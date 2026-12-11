@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #if defined(DSI_NTR_BUILD)
 #include <malloc.h>
@@ -66,6 +67,37 @@ std::uint32_t g_liveCount = 0;
 std::uint32_t g_dropped = 0;
 std::uint32_t g_droppedSites = 0; // of those: no free call-site slot
 bool g_busy = false;
+// Live bytes and blocks per size class of every operator new block from the
+// main heap (malloc_usable_size: <=16, 32, ... 16K, more): where the heap
+// goes when most of it is in blocks too small for the site table.
+constexpr int kSizeClasses = 12;
+std::uint32_t g_classBytes[kSizeClasses];
+std::uint32_t g_classCount[kSizeClasses];
+inline int sizeClassOf(std::size_t usable)
+{
+	int c = 0;
+	std::size_t limit = 16;
+	while (c < kSizeClasses - 1 && usable > limit)
+	{
+		limit <<= 1;
+		++c;
+	}
+	return c;
+}
+inline void classAdd(void *p)
+{
+	const std::size_t usable = malloc_usable_size(p);
+	const int c = sizeClassOf(usable);
+	g_classBytes[c] += static_cast<std::uint32_t>(usable);
+	++g_classCount[c];
+}
+inline void classRemove(void *p)
+{
+	const std::size_t usable = malloc_usable_size(p);
+	const int c = sizeClassOf(usable);
+	g_classBytes[c] -= static_cast<std::uint32_t>(usable);
+	--g_classCount[c];
+}
 // How many tracked blocks hash to each of these buckets: operator delete of a
 // block that was never tracked (nearly all of them) stops here instead of
 // probing the table.
@@ -394,6 +426,8 @@ inline void *allocate(std::size_t n, bool mayThrow, std::uint32_t lr, const std:
 		}
 #endif
 	void *p = std::malloc(n != 0 ? n : 1);
+	if (p != nullptr)
+		classAdd(p);
 	if (p == nullptr)
 	{
 		if (mayThrow)
@@ -495,6 +529,7 @@ void operator delete(void *p) noexcept
 		}
 	}
 #endif
+	classRemove(p);
 	std::free(p);
 }
 
@@ -558,6 +593,15 @@ void dsiHeapProfileReport()
 		MC_LOG_INFO("dsi", "bootpool %u/%u pages in use (peak %u)\n", g_poolUsed, g_poolPages, g_poolPeak);
 	MC_LOG_INFO("dsi", "slabs %u live, %u pages in use (peak %u)\n", g_slabsLive, g_slabPagesUsed, g_slabPagesPeak);
 #endif
+	{
+		char line[256];
+		int len = std::snprintf(line, sizeof(line), "heapsizes");
+		static const char *const kNames[kSizeClasses] = {"16", "32", "64", "128", "256", "512", "1K", "2K", "4K", "8K", "16K", "more"};
+		for (int c = 0; c < kSizeClasses && len > 0 && len < static_cast<int>(sizeof(line)) - 24; ++c)
+			len += std::snprintf(line + len, sizeof(line) - static_cast<std::size_t>(len), " %s:%uKB/%u", kNames[c],
+				(unsigned)(g_classBytes[c] / 1024u), (unsigned)g_classCount[c]);
+		MC_LOG_INFO("dsi", "%s\n", line);
+	}
 	// Static: the 16 KB DTCM stack has no room for 2 KB of flags.
 	static bool printed[kSiteCount];
 	std::memset(printed, 0, sizeof(printed));

@@ -31,6 +31,10 @@ class WorldChunkManager;
 // setBlockMetadata and the population writers): a memo of what blocks the
 // mesher read stands while this has not moved (DsiGreedyMesh.cpp).
 extern unsigned g_dsiChunkWriteSerial;
+// Moves whenever a chunk's section pointer changes (a section created,
+// cleared or replaced, or a chunk's sections freed): dsiFloodLight() keeps
+// the section pointers of its 5x5 chunk window while this stands still.
+extern unsigned g_chunkSectionLayoutSerial;
 
 class ChunkCoordIntPair;
 class TileEntity;

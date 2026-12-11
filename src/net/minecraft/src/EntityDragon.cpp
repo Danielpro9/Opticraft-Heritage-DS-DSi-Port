@@ -489,6 +489,10 @@ bool EntityDragon::destroyBlocksInAABB(AxisAlignedBB *box)
         {
             for (int_t z = minZ; z <= maxZ; ++z)
             {
+                // Past the loaded chunks (it flies a ring beyond them): nothing
+                // to break, and reading would load the chunk.
+                if (!worldObj->blockExists(x, 64, z))
+                    continue;
                 const int_t blockId = worldObj->getBlockId(x, y, z);
                 if (blockId == 0)
                     continue;

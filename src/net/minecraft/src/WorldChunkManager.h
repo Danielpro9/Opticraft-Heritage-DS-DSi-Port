@@ -8,6 +8,9 @@
 #include "NoiseBuffer.h"
 #include "platform/PlatformTuning.h"
 #include "java/Type.h"
+#if defined(DSI_BETA_TERRAIN)
+#include "dsi/world/BetaClimate.h"
+#endif
 
 class BiomeCache;
 class BiomeGenBase;
@@ -87,6 +90,26 @@ protected:
     const std::vector<int_t> &biomeIdArea(int_t x, int_t z, int_t width, int_t height);
     const std::vector<int_t> &coarseBiomeIdArea(int_t x, int_t z, int_t width, int_t height);
 
+#if defined(DSI_BETA_TERRAIN)
+    // Beta 1.7.3 worlds (WorldGenProfile::kBeta): the climate fields
+    // (dsi/world/BetaClimate.h) instead of the GenLayer chain, as 1.2.5 ids.
+    std::unique_ptr<BetaClimate::Source> betaSource;
+    std::vector<int_t> betaBiomeIds;
+    std::vector<std::uint8_t> betaScratch;
+    const std::vector<int_t> &betaBiomeIdArea(int_t x, int_t z, int_t width, int_t height, int_t step);
+    // The Beta biomes of the last chunks the generator worked out (it needs
+    // them anyway): the biome cache reads a chunk's block back from here
+    // instead of sampling the climate again.
+    struct BetaChunkMemo { int_t x = 0, z = 0; bool valid = false; std::uint8_t biome[256]; };
+    BetaChunkMemo betaMemo[4];
+    int_t betaMemoNext = 0;
+public:
+    // biome: the chunk's 16x16 Beta biomes from (x, z), BetaClimate's layout.
+    void betaRememberChunk(int_t x, int_t z, const std::uint8_t *biome);
+    // The world's Beta climate (null outside Beta worlds).
+    const BetaClimate::Source *betaClimate() const { return betaSource.get(); }
+protected:
+#endif
 #if PLATFORM_FAST_BIOME_SOURCE
     // Off in Java 1.2.5 worlds (WorldGenProfile): the GenLayer chain is read.
     bool useFastSource = false;
