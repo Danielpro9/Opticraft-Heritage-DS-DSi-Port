@@ -1,127 +1,168 @@
-# OptiCraft Heritage
+# OptiCraft: Nintendo DSi / DS Edition
 
-OptiCraft Heritage is a heavily modified, clean-room C++ implementation of classic Minecraft-era gameplay designed around portability, low-end hardware, and console-specific optimization.
+Minecraft 1.2.5 running natively on the **Nintendo DSi** and **Nintendo DS / DS Lite** — a port of OptiCraft Heritage, an independent clean-room C++ reimplementation of classic Minecraft.
 
-This repository is not intended to be a line-for-line source translation. The runtime, platform layers, rendering paths, input backends, storage systems, user interface, asset loading, memory policies, and console support have been extensively reworked for the needs of this project.
+This port is focused on the Nintendo DSi and Nintendo DS, optimizing the codebase to run smoothly on both consoles while development continues to push performance even further on the consoles.
 
-## Project goals
+> **Disclaimer:** This is a fan project and is not affiliated with, endorsed by, or sponsored by Mojang Studios, Microsoft, or Nintendo. No copyrighted Minecraft game files (textures, sounds, or music) are included or distributed; you must provide your own legally purchased copy of **Minecraft Java Edition 1.2.5** to generate the required `assets.pak` file on your PC.
 
-- Keep the implementation portable across desktop PC, PlayStation 2, and Nintendo Wii.
-- Preserve the intended classic gameplay and visual behavior where practical while allowing platform-specific adaptations.
-- Run on constrained hardware through aggressive memory, rendering, chunk, and asset-loading optimizations.
-- Keep platform code isolated behind explicit backends instead of scattering host-specific logic through the game code.
-- Maintain a debuggable and production-oriented C++17 codebase.
+---
 
-## Clean-room implementation
+## AI Disclosure
 
-OptiCraft Heritage is developed as a clean-room implementation. The project code is independently implemented in C/C++ and is heavily modified around its own runtime and platform architecture.
+This entire port (both the Nintendo DSi and original Nintendo DS builds) was created and optimized with the assistance of AI (**Claude**), directed, tested, and debugged on real **Nintendo DSi** and **Nintendo DS Fat** hardware.
 
-The project does not rely on original proprietary game source code as part of its implementation. Compatibility-oriented behavior may be reproduced from observable behavior, documented formats, protocol behavior, and independently developed interfaces.
+---
 
-This project is not affiliated with, endorsed by, or sponsored by Mojang Studios or Microsoft.
+## Features & What Works
 
-## Supported targets
+* **Game Modes & Worlds:** Survival and Creative modes, world generation, saving, and deleting worlds (supports loading Minecraft 1.2.5 worlds from PC).
+* **Dimensions:** Full support for the Overworld, **The Nether**, and **The End** on both versions.
+* **Performance & Graphics:**
+  * Focused on running at a smooth **30 FPS** on both consoles, with an unlockable **60 FPS** experimental option on the Nintendo DSi.
+  * Day/night cycle and **dynamic lighting** support.
+  * Texture pack (`texturepacks/`) and custom skin support.
+* **Dual-Screen Gameplay & Controls:** Uses both screens during gameplay, featuring touch-screen menus, hotbar, inventory (Legacy Crafting and Java inventory), full button remapping, and optional ABXY camera controls.
+* **Audio:** Sound effects and music support.
+* **Multiplayer:** Local multiplayer between DS and DSi consoles, as well as online multiplayer with **Java 1.2.5 servers** over Wi-Fi on both versions (includes in-game chat). *(Note: A dedicated `no-net` DS ROM is built alongside the Wi-Fi build to maximize available RAM and performance in singleplayer).*
+* All Java 1.2.5 features works
 
-### PC
+---
 
-The desktop build uses SDL2, OpenGL, and the shared platform abstraction layer. A dedicated 32-bit legacy profile is available for older SSE2-class CPUs and legacy OpenGL hardware.
+## World Generation Modes
 
-### PlayStation 2
+**OptiCraft** Terrain: A simplified version of Minecraft Java terrain designed to fit better within the hardware limits of both the Nintendo DS and Nintendo DSi.
 
-The PS2 build uses a native platform backend with PS2SDK support, GS-specific rendering, console-aware memory policies, asynchronous asset loading, platform storage, controller input, and optional VU-assisted terrain paths.
+**Minecraft Java 1.2.5 Terrain**: Standard unmodified Java 1.2.5 terrain; currently experimental and Nintendo DSi only due to higher resource and memory demands, it can still experience issues while loading terrain because it is much heavier.
 
-The expected USB application directory is:
+**Minecraft Java Beta 1.7.3** Terrain: Classic Beta 1.7.3 terrain; also experimental and Nintendo DSi only for the same optimization reasons as Java 1.2.5 terrain, and still prone to terrain-loading issues on DSi due to its heavier workload, though it runs slightly better than the Java 1.2.5 terrain.
 
-```text
-mass:/OptiCraftHeritage/
-```
+**(Planned for Bringing both Java 1.2.5 and Beta 1.7.3 terrain generation to the original Nintendo DS is planned, once the codebase is further optimized to port them)**
 
-### Nintendo Wii
+---
 
-The Wii build uses devkitPPC/libogc and a native GX rendering path. The Homebrew Channel layout remains:
+## Building from Source & Generating `assets.pak`
 
-```text
-apps/OptiCraft/
-```
+### Step 1: Prerequisites (One-Time Setup)
+1. **OS:** Windows 10/11 (or Linux / macOS with Docker).
+2. **Docker Desktop:** Install [Docker Desktop](https://www.docker.com/products/docker-desktop/). On Windows, running `COMPILAR OPTICRAFT.bat` will attempt to install it automatically via `winget` if missing. Open Docker Desktop and wait until it reports **"Engine running"**.
+3. **Complete Source Tree:** Extract the entire repository, ensuring `external\zlib` and `external\stb` are present.
+4. **Your Legal Copy of Minecraft Java Edition 1.2.5:**
+   * The **1.2.5 client `.jar`** (typically located at `%APPDATA%\.minecraft\versions\1.2.5\1.2.5.jar`, or `bin\minecraft.jar` on legacy setups). Any `.jar` filename works.
+   * The **`resources` folder** (`%APPDATA%\.minecraft\resources`) containing `sound`, `newsound`, `music`, `newmusic`, and `streaming` (required for in-game sound effects and music).
 
-## Source layout
-
-```text
-src/
-  client/       Client-side shared code
-  java/         Java compatibility/runtime helpers
-  net/          Game implementation
-  platform/     Shared platform interfaces and backend selection
-  pc/           Desktop-specific implementation
-  ps2/          PlayStation 2 implementation
-  wii/          Nintendo Wii implementation
-  util/         Shared utility code
-
-cmake/          Toolchains, source selection, and platform build logic
-external/       Third-party dependencies
-```
-
-Platform targets deliberately select one implementation for each public backend. This keeps PC, PS2, and Wii implementations from accidentally entering the same link target.
-
-## Building
-
-CMake 3.21 or newer is required. Presets are defined in `CMakePresets.json`.
-
-### Desktop
+### Step 2: Add Your Minecraft Files
+In the root of the project (next to `COMPILAR OPTICRAFT.bat`), locate the `Java_DS_DSi` folder (if it doesn't exist yet, run the `.bat` once to create it) and copy your files inside:
 
 ```text
-cmake --preset gcc-debug
-cmake --build --preset gcc-debug
+Java_DS_DSi\1.2.5.jar      <- Your Minecraft 1.2.5 .jar
+Java_DS_DSi\resources\     <- Your complete resources folder
+
+*(This folder is ignored by git and never distributed).*
 ```
 
-For a normal optimized build:
+### Step 3: Compile (Windows)
+Double-click **`COMPILAR OPTICRAFT.bat`**.
+* On the first run, it downloads the BlocksDS build image and prepares the asset converter (this takes a few minutes; subsequent builds only recompile modified files).
+* If your `.jar` and `resources` folder are found inside `Java_DS_DSi\`, it converts all textures, sounds, and music into:
+  ```text
+  bin\OptiCraft\assets.pak
+  
+* It compiles three `.nds` ROMs (without embedded copyrighted data):
+  * `bin\OptiCraftDsi.nds` — **Nintendo DSi** (and Nintendo 3DS in DSi mode)
+  * `bin\OptiCraftDs.nds` — **Original Nintendo DS** (NTR mode), offline / no-network build (more free RAM for singleplayer)
+  * `bin\OptiCraftDsNet.nds` — **Original Nintendo DS** (NTR mode) with Wi-Fi enabled for LAN & online multiplayer
 
-```text
-cmake --preset gcc-release
-cmake --build --preset gcc-release
-```
-
-### 32-bit / legacy PC
-
-The CMake presets do not hardcode an MSYS2 installation path. On Windows, use:
-
-```text
-build_gcc32.bat legacy
-```
-
-The batch file owns the local MSYS2 installation path instead of exposing it through CMake. To use another installation without editing the project:
-
+**Additional CLI Build Options (Windows):**
 ```bat
-set OPTICRAFT_MSYS2_ROOT=D:\Tools\msys64
-build_gcc32.bat legacy
+"COMPILAR OPTICRAFT.bat" dsi     :: Build only the DSi ROM
+"COMPILAR OPTICRAFT.bat" ds      :: Build only the DS ROMs
+"COMPILAR OPTICRAFT.bat" datos   :: Generate only bin\OptiCraft\assets.pak
+"COMPILAR OPTICRAFT.bat" clean   :: Clean previous build artifacts
 ```
 
-The accepted modes are `debug`, `release`, and `legacy`.
+### Building on Linux / macOS (Docker)
+From `src/dsi`:
+```bash
+# Nintendo DSi
+docker run --rm -v "$PWD/../..:/repo" -w /repo/src/dsi skylyrac/blocksds:slim-latest \
+  bash -lc "make -j4 -f Makefile.game"
 
-### PlayStation 2
+# Original Nintendo DS (No-Net / Singleplayer)
+docker run --rm -v "$PWD/../..:/repo" -w /repo/src/dsi skylyrac/blocksds:slim-latest \
+  bash -lc "make -j4 -f Makefile.game VARIANT_NAME=OptiCraftDs NTR_COMPAT=1 OPT=-Os EXTRA_DEFINES='-DDSI_NTR_BUILD=1 -DNO_NETWORK -DDSI_SAMPLE_PROFILER=0'"
 
-```text
-cmake --preset ps2-release
-cmake --build --preset ps2-release
+# Original Nintendo DS (With Wi-Fi Multiplayer)
+docker run --rm -v "$PWD/../..:/repo" -w /repo/src/dsi skylyrac/blocksds:slim-latest \
+  bash -lc "make -j4 -f Makefile.game VARIANT_NAME=OptiCraftDsNet NTR_COMPAT=1 NTR_NET=1 OPT=-Os EXTRA_DEFINES='-DDSI_NTR_BUILD=1 -DDSI_SAMPLE_PROFILER=0'"
 ```
 
-Use `ps2-debug` for a debug build. Asset staging remains a separate step so large runtime data is not recopied after every link.
-
-### Nintendo Wii
-
-```text
-cmake --preset wii-release
-cmake --build --preset wii-release
+To generate `assets.pak` from the repository root:
+```bash
+docker build -t opticraft-assets:2 tools/assets
+docker run --rm -v "$PWD:/repo" -w /repo opticraft-assets:2 python scripts/build_assets.py \
+  --jar /repo/Java_DS_DSi/1.2.5.jar --resources /repo/Java_DS_DSi/resources \
+  --work /repo/build_assets --out /repo/bin/OptiCraft/assets.pak
 ```
 
-Use `wii-debug` for a debug build and `wii-bringup` for the minimal hardware/toolchain bring-up target.
+---
 
-## Development notes
+## SD Card Installation & Playing
 
-OptiCraft Heritage contains substantial platform-specific changes compared with the behavior it reproduces. Examples include custom render backends, legacy UI work, low-memory chunk policies, console input layers, asset streaming, platform storage, audio backends, profiling, and console-specific performance tuning.
+1. **Copy Game Data (`assets.pak`):**
+   Copy the generated `bin\OptiCraft` folder to the **root** of your SD card:
+   * **Original Nintendo DS:** `sd:/OptiCraft/assets.pak`
+   * **Nintendo DSi:** `sd:/OptiCraft/assets.pak`
+   > **Note:** The DSi build checks `sd:/OptiCraftDSi` first and falls back to `sd:/OptiCraft` if not found. Using `OptiCraftDSi` keeps worlds, settings, and logs isolated if you also have the 3DS port on the same SD card.
+2. **Copy the ROM:**
+   Place the `.nds` ROM wherever your launcher looks for games:
+   * **DSi (TWiLight Menu++, Unlaunch, Memory Pit...):** `OptiCraftDsi.nds`
+   * **Original DS (Slot-1 Flashcart with DLDI):** `OptiCraftDs.nds` (or `OptiCraftDsNet.nds` for multiplayer)
+3. **Optional Extras:**
+   * Copy PC Minecraft 1.2.5 worlds into `/OptiCraft/saves/` (or `/OptiCraftDSi/saves/`).
+   * Place custom texture packs in `/OptiCraft/texturepacks/` (or `/OptiCraftDSi/texturepacks/`).
+4. **Launch:** Start the ROM from your homebrew menu. Worlds (`saves/`), configuration files, and `debug.log` are saved automatically inside the active game folder. If `assets.pak` is missing, the ROM will display the exact path where it expects the file.
 
-When changing shared systems, keep the platform abstraction boundary intact and avoid introducing PC-only assumptions into common code. Likewise, console-specific optimizations should remain behind platform policies or dedicated backends whenever possible.
+---
 
-## Third-party software
+## Controls
 
-Third-party libraries are kept under `external/` and retain their respective licenses and notices. Review those licenses independently before redistributing binaries.
+*(Note: Controls can be remapped in the Options menu)*
+
+| Input | Action (In-Game) |
+| :--- | :--- |
+| **D-Pad** | Move / Walk |
+| **Touch Screen** | Camera look, hotbar, inventory & menus |
+| **ABXY** | Action buttons / Optional camera look mode |
+| **L / R** | Place / Use & Break / Attack |
+| **START** | Pause menu |
+| **SELECT** | Sneak / Debug options |
+| **B + D-Pad Up** | Open multiplayer chat |
+
+---
+
+## Troubleshooting & Bug Reports
+
+* **"Docker is not running":** Open Docker Desktop and wait until it says `"Engine running"`.
+* **"Missing `external\zlib`":** Ensure the full repository archive was extracted.
+* **`[SIN DATOS]` warning during build:** Your `1.2.5.jar` was not found in `Java_DS_DSi\` (the ROMs will still compile, but `assets.pak` won't be generated).
+* **No sound or music in-game:** Ensure the `resources` folder was placed inside `Java_DS_DSi\` before building `assets.pak`.
+
+If you encounter a crash or bug in-game, please open an Issue with a screenshot and attach the **`debug.log`** file located inside `/OptiCraft/` (or `/OptiCraftDSi/`) on your SD card.
+
+---
+
+## Clean-Room Implementation
+
+OptiCraft Heritage is developed as an independent clean-room implementation in C/C++, engineered around its own runtime, memory policies, and console-specific rendering backends. It does not contain proprietary source code or copyrighted assets from Mojang Studios or Microsoft.
+
+---
+
+## Credits
+
+* **OptiJuegos:** Creator of [OptiCraft Heritage], the clean-room C++ engine this project is based on.
+*  **Claude (by Anthropic)**: wrote the code of the DS/DSi Port (this Port wouldn't exist without Claude)
+* **Danielpro9:** project lead and "creator" of both the **Nintendo DSi** and **Nintendo DS** ports, tested on real Nintendo hardware.
+* **JohanGCX**, creator of https://github.com/JohanGCX/EaglercraftDS-1.7.3 , and I use the bottom screen style as it looks in-game.
+* **atomik07/yetanothervocaloidfan (Friend)**:A Tested early builds of the Nintendo DSi port on real DSi hardware.
+* **BlocksDS, libnds & DSWiFi:** Nintendo DS / DSi homebrew toolchain and libraries.
