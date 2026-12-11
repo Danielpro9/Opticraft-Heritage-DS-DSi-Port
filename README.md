@@ -31,12 +31,14 @@ This entire port (both the Nintendo DSi and original Nintendo DS builds) was cre
 
 ## World Generation Modes
 
-### OptiCraft
+### OptiCraft:
 Terrain: A simplified version of Minecraft Java terrain designed to fit better within the hardware limits of both the Nintendo DS and Nintendo DSi.
 
-**Minecraft Java 1.2.5 Terrain**: Standard unmodified Java 1.2.5 terrain; currently experimental and Nintendo DSi only due to higher resource and memory demands, it can still experience issues while loading terrain because it is much heavier.
+### Minecraft Java 1.2.5 Terrain:
+ Standard unmodified Java 1.2.5 terrain; currently experimental and Nintendo DSi only due to higher resource and memory demands, it can still experience issues while loading terrain because it is much heavier.
 
-**Minecraft Java Beta 1.7.3** Terrain: Classic Beta 1.7.3 terrain; also experimental and Nintendo DSi only for the same optimization reasons as Java 1.2.5 terrain, and still prone to terrain-loading issues on DSi due to its heavier workload, though it runs slightly better than the Java 1.2.5 terrain.
+### Minecraft Java Beta 1.7.3 Terrain:
+Classic Beta 1.7.3 terrain; also experimental and Nintendo DSi only for the same optimization reasons as Java 1.2.5 terrain, and still prone to terrain-loading issues on DSi due to its heavier workload, though it runs slightly better than the Java 1.2.5 terrain.
 
 **(Planned for Bringing both Java 1.2.5 and Beta 1.7.3 terrain generation to the original Nintendo DS is planned, once the codebase is further optimized to port them)**
 
